@@ -1,0 +1,6 @@
+{
+  "name": "ATLAS",
+  "description": "Mobile-first EUR/USD signal dashboard with deterministic rules, CAD risk calculator, Gemini headline summaries, and private Firestore journal.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

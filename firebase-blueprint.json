@@ -1,0 +1,166 @@
+{
+  "entities": {
+    "JournalEntry": {
+      "title": "JournalEntry",
+      "description": "Saved EUR/USD signal or rejection record owned strictly by the single ATLAS user account.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "recordedAtIso": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "ISO-8601 UTC timestamp when the signal or rejection was recorded."
+        },
+        "decision": {
+          "type": "string",
+          "enum": ["BUY", "SELL", "WAIT"],
+          "description": "Deterministic signal decision."
+        },
+        "entryType": {
+          "type": "string",
+          "enum": ["SIGNAL", "REJECTION"],
+          "description": "Whether this entry is an actionable signal or a rejected/WAIT setup."
+        },
+        "dataSource": {
+          "type": "string",
+          "enum": ["SAMPLE DATA", "MT5 BRIDGE"],
+          "description": "Origin of market candles at recording time."
+        },
+        "ruleVersion": {
+          "type": "string",
+          "maxLength": 20,
+          "pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+$",
+          "description": "Deterministic rule engine version."
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Plain-English signal or rejection reason."
+        },
+        "plannedEntry": {
+          "type": "number",
+          "description": "Planned FVG midpoint entry price or null."
+        },
+        "plannedStop": {
+          "type": "number",
+          "description": "Planned stop loss price or null."
+        },
+        "plannedTarget": {
+          "type": "number",
+          "description": "Planned opposing liquidity target price or null."
+        },
+        "plannedRR": {
+          "type": "number",
+          "description": "Planned reward-to-risk ratio or null."
+        },
+        "actualEntry": {
+          "type": "number",
+          "description": "User's actual executed entry price or null."
+        },
+        "actualExit": {
+          "type": "number",
+          "description": "User's actual exit price or null."
+        },
+        "resultR": {
+          "type": "number",
+          "description": "Realized outcome measured in R multiples or null."
+        },
+        "outcome": {
+          "type": "string",
+          "enum": ["OPEN", "WIN", "LOSS", "BREAKEVEN", "SKIPPED", "REJECTED"],
+          "description": "Journal outcome classification."
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "Personal execution or review notes."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set on creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated on edit."
+        }
+      },
+      "required": [
+        "ownerId",
+        "recordedAtIso",
+        "decision",
+        "entryType",
+        "dataSource",
+        "ruleVersion",
+        "reason",
+        "outcome",
+        "notes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RiskSettings": {
+      "title": "RiskSettings",
+      "description": "Per-account CAD risk calculator settings owned strictly by the single ATLAS user account.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "accountBalanceCad": {
+          "type": "number",
+          "description": "Account equity in CAD."
+        },
+        "riskPct": {
+          "type": "number",
+          "description": "Percent risk per trade (default 0.5)."
+        },
+        "commissionPips": {
+          "type": "number",
+          "description": "Round-turn broker commission in pips."
+        },
+        "volumeMin": {
+          "type": "number",
+          "description": "Minimum broker lot size."
+        },
+        "volumeStep": {
+          "type": "number",
+          "description": "Broker volume step increment."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated on save."
+        }
+      },
+      "required": [
+        "ownerId",
+        "accountBalanceCad",
+        "riskPct",
+        "commissionPips",
+        "volumeMin",
+        "volumeStep",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/journal/{entryId}": {
+      "schema": { "$ref": "JournalEntry" },
+      "description": "Private signal and rejection journal entries belonging strictly to the verified owner."
+    },
+    "/settings/{userId}": {
+      "schema": { "$ref": "RiskSettings" },
+      "description": "Private CAD risk calculator configuration document keyed by owner UID."
+    }
+  }
+}
