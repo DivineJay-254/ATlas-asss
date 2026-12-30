@@ -1,48 +1,43 @@
-import {
-  aggregate5MCandles,
-  EURUSD_SYMBOL_SPEC,
-  PRICE_LABEL,
-} from '../shared/engine.ts';
+import { findNearbyHighImpactNews } from '../shared/engine.ts';
+import { findNearbyHighImpactUsdNews } from '../shared/goldEngine.ts';
 import type {
-  Candle,
+  AppNotification,
   ConnectionCheckResult,
   ConnectionsTestResponse,
   EconomicEvent,
-  GoldSnapshotPayload,
+  FeedsSnapshotPayload,
   HeadlineItem,
-  MarketSnapshotPayload,
-  RateLimitStatus,
-  SchedulerStatus,
 } from '../shared/types.ts';
 
-const FIVE_MIN_MS = 5 * 60 * 1000;
-const FIFTEEN_MIN_MS = 15 * 60 * 1000;
+const FIVE_SEC_MS = 5 * 1000;
 const ONE_HOUR_MS = 60 * 60 * 1000;
-const FOUR_HOUR_MS = 4 * 60 * 60 * 1000;
-const CALENDAR_REFRESH_MS = 30 * 60 * 1000;
-const HEADLINES_REFRESH_MS = 15 * 60 * 1000;
-const MAX_CANDLE_BUFFER = 5000;
-const POST_CLOSE_DELAY_MS = 8_000; // Wait 8s after each 5M UTC close before fetching EUR/USD
-const GOLD_STAGGER_MS = 14_000; // Stagger XAU/USD +14s later to smooth minute rate limit usage
+const CALENDAR_REFRESH_MS = 2 * 60 * 1000;
+const HEADLINES_REFRESH_MS = 15 * 1000;
+const BIQUOTE_MIN_INTERVAL_MS = 60 * 1000;
+const FINNHUB_429_BACKOFF_MS = 60 * 1000;
+const BIQUOTE_429_BACKOFF_MS = 5 * 60 * 1000;
+const MARKETWATCH_REFRESH_MS = 60 * 1000;
+const MARKETWATCH_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const BIQUOTE_CALENDAR_URL = 'https://biquote.io/api/calendar';
+const MARKETWATCH_RSS_FEEDS = [
+  { url: 'https://feeds.content.dowjones.io/public/rss/mw_topstories', label: 'MarketWatch' },
+  { url: 'https://feeds.content.dowjones.io/public/rss/mw_bulletins', label: 'MarketWatch Bulletins' },
+];
+const MAX_NOTIFICATIONS = 50;
+const NOTIFY_DEDUPE_MS = 60 * 60 * 1000;
 
-// Strictly under Twelve Data free limits (8 req/min, 800 req/day)
-export const TWELVEDATA_MINUTE_LIMIT = 7;
-export const TWELVEDATA_DAY_LIMIT = 790;
+const CRITICAL_MACRO_PATTERN =
+  /\b(fomc|fed interest rate|ecb interest rate|non-?farm payroll|consumer price index|\bcpi\b|core pce)\b/i;
+const GOLD_HEADLINE_PATTERN =
+  /\b(gold|xau|xau\/usd|xauusd|bullion|precious metal|precious metals|comex|spot gold|gold price|gold prices)\b/i;
+const MARKET_MOVING_PATTERN =
+  /\b(fed|fomc|powell|ecb|lagarde|boe|boj|central bank|cpi|inflation|nfp|payroll|rate cut|rate hike|interest rate|tariff|tariffs|sanction|war|missile|gdp|pce|recession|crash|plunge|surge|sell-?off|default|stimulus|unemployment|jobs report|pmi|treasury|yield|opec|crude|oil|gold|xau|eur\/usd|eurusd|dollar|dxy|bitcoin|btc|sec|etf|bank crisis)\b/i;
 
-const USER_AGENT = 'ATLAS-Signal-Dashboard/2.0';
-
-function roundTo(n: number, decimals: number): number {
-  const factor = Math.pow(10, decimals);
-  return Math.round(n * factor) / factor;
+export function isMarketMovingHeadline(item: Pick<HeadlineItem, 'title' | 'summary'>): boolean {
+  return MARKET_MOVING_PATTERN.test(`${item.title} ${item.summary}`);
 }
 
-function round5(n: number): number {
-  return roundTo(n, 5);
-}
-
-function getUtcDayKey(nowMs: number): string {
-  return new Date(nowMs).toISOString().slice(0, 10);
-}
+const USER_AGENT = 'ATLAS-Signal-Dashboard/3.0';
 
 /**
  * Strips API key query params and literal secret values from any error text.
@@ -62,7 +57,6 @@ export function redactSecrets(input: string, extraSecrets: Array<string | undefi
 
 function getSecrets() {
   return {
-    twelveDataKey: process.env.TWELVEDATA_KEY?.trim() || '',
     finnhubKey: process.env.FINNHUB_KEY?.trim() || '',
     geminiKey: process.env.GEMINI_API_KEY?.trim() || '',
   };
@@ -70,73 +64,8 @@ function getSecrets() {
 
 function allSecretValues(): string[] {
   const s = getSecrets();
-  return [s.twelveDataKey, s.finnhubKey, s.geminiKey].filter(Boolean);
+  return [s.finnhubKey, s.geminiKey].filter(Boolean);
 }
-
-/**
- * Enforces strict Twelve Data rate limits (< 8 req/min and < 800 req/day UTC).
- */
-export class TwelveDataRateLimiter {
-  private readonly minuteLimit: number;
-  private readonly dayLimit: number;
-  private minuteTimestamps: number[] = [];
-  private dayKeyUtc: string;
-  private dayCount = 0;
-
-  constructor(minuteLimit = TWELVEDATA_MINUTE_LIMIT, dayLimit = TWELVEDATA_DAY_LIMIT) {
-    this.minuteLimit = minuteLimit;
-    this.dayLimit = dayLimit;
-    this.dayKeyUtc = getUtcDayKey(Date.now());
-  }
-
-  private prune(nowMs: number): void {
-    const cutoff = nowMs - 60_000;
-    this.minuteTimestamps = this.minuteTimestamps.filter((ts) => ts > cutoff);
-    const key = getUtcDayKey(nowMs);
-    if (key !== this.dayKeyUtc) {
-      this.dayKeyUtc = key;
-      this.dayCount = 0;
-    }
-  }
-
-  canConsume(nowMs = Date.now()): { ok: boolean; reason?: string } {
-    this.prune(nowMs);
-    if (this.minuteTimestamps.length >= this.minuteLimit) {
-      return {
-        ok: false,
-        reason: `Twelve Data minute budget reached (${this.minuteTimestamps.length}/${this.minuteLimit} req/min; keeping strictly under 8/min).`,
-      };
-    }
-    if (this.dayCount >= this.dayLimit) {
-      return {
-        ok: false,
-        reason: `Twelve Data daily budget reached (${this.dayCount}/${this.dayLimit} req/day; keeping strictly under 800/day).`,
-      };
-    }
-    return { ok: true };
-  }
-
-  consume(nowMs = Date.now()): { ok: boolean; reason?: string } {
-    const check = this.canConsume(nowMs);
-    if (!check.ok) return check;
-    this.minuteTimestamps.push(nowMs);
-    this.dayCount += 1;
-    return { ok: true };
-  }
-
-  getStatus(nowMs = Date.now()): RateLimitStatus {
-    this.prune(nowMs);
-    return {
-      minuteUsed: this.minuteTimestamps.length,
-      minuteLimit: 8,
-      dayUsed: this.dayCount,
-      dayLimit: 800,
-      dayKeyUtc: this.dayKeyUtc,
-    };
-  }
-}
-
-export const twelveDataLimiter = new TwelveDataRateLimiter();
 
 function safeHttpUrl(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
@@ -153,14 +82,9 @@ function safeHttpUrl(raw: unknown): string | undefined {
   }
 }
 
-function formatDateYmdUtc(ms: number): string {
-  return new Date(ms).toISOString().slice(0, 10);
-}
-
 function parseUtcTimestamp(raw: string): number | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  // Already has timezone info (Z or ±HH:MM)
   if (/[zZ]|[+-]\d{2}:?\d{2}$/.test(trimmed)) {
     const ms = Date.parse(trimmed);
     return Number.isNaN(ms) ? null : ms;
@@ -168,33 +92,6 @@ function parseUtcTimestamp(raw: string): number | null {
   const iso = `${trimmed.replace(' ', 'T')}Z`;
   const ms = Date.parse(iso);
   return Number.isNaN(ms) ? null : ms;
-}
-
-interface TwelveDataTimeSeriesResponse {
-  status?: string;
-  code?: number;
-  message?: string;
-  meta?: {
-    symbol?: string;
-    interval?: string;
-    timezone?: string;
-  };
-  values?: Array<{
-    datetime?: string;
-    open?: string;
-    high?: string;
-    low?: string;
-    close?: string;
-  }>;
-}
-
-interface TwelveDataExchangeRateResponse {
-  status?: string;
-  code?: number;
-  message?: string;
-  symbol?: string;
-  rate?: number;
-  timestamp?: number;
 }
 
 interface BiquoteEventRaw {
@@ -211,10 +108,6 @@ interface BiquoteEventRaw {
   previous?: number | string | null;
 }
 
-const BIQUOTE_CALENDAR_URL = 'https://biquote.io/api/calendar';
-const BIQUOTE_MIN_INTERVAL_MS = 10 * 60 * 1000;
-const CRITICAL_MACRO_PATTERN = /\b(fomc|fed interest rate|ecb interest rate|non-?farm payroll|consumer price index|\bcpi\b|core pce)\b/i;
-
 interface FinnhubNewsItemRaw {
   id?: number | string;
   category?: string;
@@ -223,45 +116,6 @@ interface FinnhubNewsItemRaw {
   source?: string;
   summary?: string;
   url?: string;
-}
-
-export function parseTwelveDataCandles(
-  payload: TwelveDataTimeSeriesResponse,
-  nowMs: number,
-  decimals = 5,
-): Candle[] {
-  const values = payload.values;
-  if (!Array.isArray(values)) return [];
-
-  const parsed: Candle[] = [];
-  for (const row of values) {
-    if (!row || typeof row.datetime !== 'string') continue;
-    const openMs = parseUtcTimestamp(row.datetime);
-    if (openMs === null) continue;
-
-    const o = Number(row.open);
-    const h = Number(row.high);
-    const l = Number(row.low);
-    const c = Number(row.close);
-    if (![o, h, l, c].every((n) => Number.isFinite(n) && n > 0)) continue;
-
-    const closeTime = openMs + FIVE_MIN_MS;
-    parsed.push({
-      time: openMs,
-      closeTime,
-      open: roundTo(o, decimals),
-      high: roundTo(Math.max(h, o, c), decimals),
-      low: roundTo(Math.min(l, o, c), decimals),
-      close: roundTo(c, decimals),
-      closed: closeTime <= nowMs,
-    });
-  }
-
-  const byTime = new Map<number, Candle>();
-  for (const candle of parsed) {
-    byTime.set(candle.time, candle);
-  }
-  return Array.from(byTime.values()).sort((a, b) => a.time - b.time);
 }
 
 function formatBiquoteValue(
@@ -382,8 +236,6 @@ export function parseFinnhubHeadlines(
   return items;
 }
 
-const GOLD_HEADLINE_PATTERN = /\b(gold|xau|xau\/usd|xauusd|bullion|precious metal|precious metals|comex|spot gold|gold price|gold prices)\b/i;
-
 /**
  * Filters Finnhub headlines strictly to gold-related items.
  */
@@ -448,301 +300,318 @@ async function fetchJsonWithDetails<T>(
       throw err;
     }
 
-    if (parsed === null) {
-      const err = new Error(
-        `Invalid JSON response (HTTP ${res.status}): ${redactSecrets(text.slice(0, 180), allSecretValues())}`,
-      ) as Error & { httpStatus?: number };
-      err.httpStatus = res.status;
-      throw err;
-    }
-
     return { status: res.status, data: parsed as T };
   } finally {
     clearTimeout(timer);
   }
 }
 
-function mergeCandles(existing: Candle[], incoming: Candle[], nowMs: number): Candle[] {
-  const map = new Map<number, Candle>();
-  for (const c of existing) {
-    map.set(c.time, { ...c, closed: c.closeTime <= nowMs });
-  }
-  for (const c of incoming) {
-    map.set(c.time, { ...c, closed: c.closeTime <= nowMs });
-  }
-  const merged = Array.from(map.values()).sort((a, b) => a.time - b.time);
-  return merged.length > MAX_CANDLE_BUFFER ? merged.slice(-MAX_CANDLE_BUFFER) : merged;
+function decodeXmlEntities(raw: string): string {
+  return raw
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&#(\d+);/g, (_m, dec) => {
+      const code = Number.parseInt(dec, 10);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&nbsp;/g, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
-// Persistent in-memory live state populated strictly by the scheduled server fetches
+function extractXmlTag(block: string, tag: string): string {
+  const re = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tag}>`, 'i');
+  const match = block.match(re);
+  return match ? decodeXmlEntities(match[1]) : '';
+}
+
+/**
+ * Safely parses MarketWatch RSS XML into clean HeadlineItem objects.
+ * Drops items older than 7 days to guard against stale Dow Jones RSS channels,
+ * validates http(s) URLs, and deduplicates by title.
+ */
+export function parseMarketWatchRss(
+  xml: string,
+  sourceLabel = 'MarketWatch',
+  nowMs = Date.now(),
+  limit = 12,
+): HeadlineItem[] {
+  if (!xml || typeof xml !== 'string') return [];
+  const items: HeadlineItem[] = [];
+  const seen = new Set<string>();
+  const itemMatches = xml.match(/<item\b[^>]*>[\s\S]*?<\/item>/gi) ?? [];
+
+  for (let i = 0; i < itemMatches.length; i += 1) {
+    const block = itemMatches[i];
+    const title = extractXmlTag(block, 'title');
+    if (!title) continue;
+
+    const dedupeKey = title.toLowerCase();
+    if (seen.has(dedupeKey)) continue;
+
+    const pubDateRaw = extractXmlTag(block, 'pubDate');
+    const pubMs = pubDateRaw ? Date.parse(pubDateRaw) : Number.NaN;
+    if (!Number.isNaN(pubMs)) {
+      if (nowMs - pubMs > MARKETWATCH_MAX_AGE_MS) continue;
+    }
+
+    const description = extractXmlTag(block, 'description');
+    const rawLink = extractXmlTag(block, 'link');
+    const url = safeHttpUrl(rawLink);
+    const guid = extractXmlTag(block, 'guid') || `${sourceLabel}-${i}`;
+
+    seen.add(dedupeKey);
+    items.push({
+      id: `mw-${guid.replace(/[^a-zA-Z0-9_-]/g, '').slice(-32) || i}`,
+      time: !Number.isNaN(pubMs) ? new Date(pubMs).toISOString() : new Date(nowMs).toISOString(),
+      source: sourceLabel,
+      title: title.slice(0, 220),
+      summary: (description || title).slice(0, 420),
+      url,
+    });
+
+    if (items.length >= limit) break;
+  }
+
+  return items.sort((a, b) => Date.parse(b.time) - Date.parse(a.time));
+}
+
+async function fetchTextWithTimeout(url: string, timeoutMs = 10_000): Promise<{ status: number; text: string }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        Accept: 'application/rss+xml, application/xml, text/xml, */*',
+        'User-Agent': `Mozilla/5.0 ${USER_AGENT}`,
+      },
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      const err = new Error(`HTTP ${res.status}: ${res.statusText || 'RSS feed error'}`) as Error & {
+        httpStatus?: number;
+      };
+      err.httpStatus = res.status;
+      throw err;
+    }
+    return { status: res.status, text };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ---------- In-Memory Live Feeds State (Zero Fake Data) ----------
+
 const state = {
-  candles5M: [] as Candle[],
-  currentSpotPrice: null as number | null,
-  pricesLastUpdatedIso: null as string | null,
-  pricesHealthy: false,
-  pricesError: undefined as string | undefined,
-
-  goldCandles5M: [] as Candle[],
-  goldSpotPrice: null as number | null,
-  goldLastUpdatedIso: null as string | null,
-  goldHealthy: false,
-  goldError: undefined as string | undefined,
-
-  usdcadRate: null as number | null,
-  usdcadLastUpdatedIso: null as string | null,
-  usdcadError: undefined as string | undefined,
-
   events: [] as EconomicEvent[],
-  calendarLastUpdatedIso: null as string | null,
-  calendarHealthy: false,
-  calendarError: undefined as string | undefined,
-  calendarSource: null as 'BIQUOTE' | null,
-  calendarNote: undefined as string | undefined,
-  bqLastFetchMs: 0,
-  bqCachedRawCount: 0,
-
   headlines: [] as HeadlineItem[],
   goldHeadlines: [] as HeadlineItem[],
-  headlinesLastUpdatedIso: null as string | null,
-  headlinesHealthy: false,
-  headlinesError: undefined as string | undefined,
-
-  schedulerActive: false,
-  lastRunIso: null as string | null,
-  nextRunIso: null as string | null,
-  lastUsdcadRunIso: null as string | null,
+  calendarHealthy: false,
+  calendarSource: null as 'BIQUOTE' | null,
+  calendarError: 'Waiting for first Biquote calendar check.' as string | undefined,
+  calendarNote: undefined as string | undefined,
+  calendarLastUpdatedIso: null as string | null,
   lastCalendarRunIso: null as string | null,
+  bqLastFetchMs: 0,
+  bqCachedRawCount: 0,
+  bqBackoffUntilMs: 0,
+  headlinesHealthy: false,
+  headlinesError: 'Waiting for first Finnhub news check.' as string | undefined,
+  headlinesLastUpdatedIso: null as string | null,
   lastHeadlinesRunIso: null as string | null,
+  fhBackoffUntilMs: 0,
+  headlinesSeeded: false,
+  marketWatchHeadlines: [] as HeadlineItem[],
+  marketWatchHealthy: false,
+  marketWatchError: 'Waiting for first MarketWatch news check.' as string | undefined,
+  marketWatchLastUpdatedIso: null as string | null,
+  lastMarketWatchRunIso: null as string | null,
+  marketWatchSeeded: false,
+  calendarActualsSeeded: false,
+  schedulerActive: false,
+  nextCheckIso: null as string | null,
 };
 
-type SnapshotListener = (snapshot: MarketSnapshotPayload) => void;
-const listeners = new Set<SnapshotListener>();
+const seenHeadlineTitles = new Set<string>();
+const seenMarketWatchTitles = new Set<string>();
+const seenEventActuals = new Map<string, string>();
+
+type SnapshotListener = () => void;
+const snapshotListeners = new Set<SnapshotListener>();
 
 export function subscribeSnapshotUpdates(listener: SnapshotListener): () => void {
-  listeners.add(listener);
+  snapshotListeners.add(listener);
   return () => {
-    listeners.delete(listener);
+    snapshotListeners.delete(listener);
   };
 }
 
 function emitSnapshotUpdate(): void {
-  if (listeners.size === 0) return;
-  const snap = getCurrentMarketSnapshot();
-  for (const fn of listeners) {
+  for (const fn of snapshotListeners) {
     try {
-      fn(snap);
+      fn();
     } catch {
       // Ignore individual listener errors
     }
   }
 }
 
-async function fetchEurUsd5M(isInitialBackfill: boolean): Promise<void> {
-  const { twelveDataKey } = getSecrets();
-  if (!twelveDataKey) {
-    state.pricesHealthy = false;
-    state.pricesError = 'TWELVEDATA_KEY is not configured in server secrets.';
-    return;
+// ---------- Notifications (Live Biquote High-Impact News Reminders) ----------
+
+const notifications: AppNotification[] = [];
+const lastNotifiedAt = new Map<string, number>();
+
+type NotificationListener = (alert: AppNotification) => void;
+const notificationListeners = new Set<NotificationListener>();
+
+export function subscribeNotifications(listener: NotificationListener): () => void {
+  notificationListeners.add(listener);
+  return () => {
+    notificationListeners.delete(listener);
+  };
+}
+
+export function getNotifications(): AppNotification[] {
+  return notifications.slice(0, MAX_NOTIFICATIONS);
+}
+
+export function pushAppNotification(input: {
+  symbol: string;
+  type: AppNotification['type'];
+  title: string;
+  message: string;
+  price?: number;
+  digits?: number;
+  dedupeKey?: string;
+  dedupeMs?: number;
+}): AppNotification | null {
+  const nowMs = Date.now();
+  const key = input.dedupeKey ?? `${input.symbol}|${input.type}`;
+  const dedupeWindow = input.dedupeMs ?? NOTIFY_DEDUPE_MS;
+  const prevMs = lastNotifiedAt.get(key) ?? 0;
+  if (nowMs - prevMs < dedupeWindow) return null;
+
+  lastNotifiedAt.set(key, nowMs);
+  const alert: AppNotification = {
+    id: `ntf-${nowMs}-${Math.random().toString(36).slice(2, 7)}`,
+    symbol: input.symbol,
+    type: input.type,
+    title: input.title,
+    message: input.message,
+    price: input.price,
+    digits: input.digits,
+    createdAtIso: new Date(nowMs).toISOString(),
+    read: false,
+  };
+
+  notifications.unshift(alert);
+  if (notifications.length > MAX_NOTIFICATIONS) {
+    notifications.length = MAX_NOTIFICATIONS;
   }
 
-  const slot = twelveDataLimiter.consume();
-  if (!slot.ok) {
-    state.pricesError = slot.reason;
-    return;
+  for (const fn of notificationListeners) {
+    try {
+      fn(alert);
+    } catch {
+      // Ignore individual listener errors
+    }
   }
+  return alert;
+}
 
-  const outputsize = isInitialBackfill || state.candles5M.length < 200 ? 5000 : 12;
-  const url =
-    `https://api.twelvedata.com/time_series` +
-    `?symbol=${encodeURIComponent('EUR/USD')}` +
-    `&interval=5min` +
-    `&outputsize=${outputsize}` +
-    `&timezone=UTC` +
-    `&apikey=${encodeURIComponent(twelveDataKey)}`;
-
-  try {
-    const { data } = await fetchJsonWithDetails<TwelveDataTimeSeriesResponse>(url, 12_000);
-    if (data.status === 'error' || (data.code && data.code >= 400)) {
-      throw new Error(redactSecrets(data.message || 'Twelve Data returned an error.', allSecretValues()));
-    }
-
-    const nowMs = Date.now();
-    const parsed = parseTwelveDataCandles(data, nowMs);
-    if (parsed.length === 0) {
-      throw new Error('Twelve Data returned zero valid EUR/USD 5M candles.');
-    }
-
-    state.candles5M = mergeCandles(state.candles5M, parsed, nowMs);
-    const closed = state.candles5M.filter((c) => c.closed);
-    if (closed.length < 10) {
-      state.pricesHealthy = false;
-      state.pricesError = `Insufficient closed 5M candles received (${closed.length}).`;
-      return;
-    }
-
-    const latestClosed = closed[closed.length - 1];
-    state.currentSpotPrice = latestClosed.close;
-    state.pricesLastUpdatedIso = new Date(latestClosed.closeTime).toISOString();
-    state.pricesHealthy = true;
-    state.pricesError = undefined;
-  } catch (err) {
-    const msg = redactSecrets(
-      err instanceof Error ? err.message : 'Failed to fetch EUR/USD 5M candles from Twelve Data.',
-      allSecretValues(),
-    );
-    state.pricesError = msg;
-    // Keep any prior buffered candles only so timestamps remain visible, but mark unhealthy if none
-    if (state.candles5M.length < 10) {
-      state.pricesHealthy = false;
-    }
-    console.warn('[ATLAS][TwelveData 5M]', msg);
+function checkNewsWindowAlerts(nowMs = Date.now()): void {
+  if (!state.calendarHealthy || state.events.length === 0) return;
+  const nearEurUsd = findNearbyHighImpactNews(state.events, nowMs);
+  if (nearEurUsd) {
+    pushAppNotification({
+      symbol: nearEurUsd.currency === 'EUR' ? 'EUR/USD' : 'USD PAIRS',
+      type: 'NEWS',
+      title: `HIGH ${nearEurUsd.currency} News Alert`,
+      message: `${nearEurUsd.title} is within 30 minutes.`,
+      dedupeKey: `news|${nearEurUsd.id}`,
+    });
+  }
+  const nearGold = findNearbyHighImpactUsdNews(state.events, nowMs);
+  if (nearGold && (!nearEurUsd || nearGold.id !== nearEurUsd.id)) {
+    pushAppNotification({
+      symbol: 'XAU/USD',
+      type: 'NEWS',
+      title: 'HIGH USD News Alert (Gold)',
+      message: `${nearGold.title} is within 30 minutes.`,
+      dedupeKey: `news|${nearGold.id}`,
+    });
   }
 }
 
-async function fetchXauUsd5M(isInitialBackfill: boolean): Promise<void> {
-  const { twelveDataKey } = getSecrets();
-  if (!twelveDataKey) {
-    state.goldHealthy = false;
-    state.goldError = 'TWELVEDATA_KEY is not configured in server secrets.';
-    return;
-  }
-
-  const slot = twelveDataLimiter.consume();
-  if (!slot.ok) {
-    state.goldError = slot.reason;
-    return;
-  }
-
-  const outputsize = isInitialBackfill || state.goldCandles5M.length < 200 ? 5000 : 12;
-  const url =
-    `https://api.twelvedata.com/time_series` +
-    `?symbol=${encodeURIComponent('XAU/USD')}` +
-    `&interval=5min` +
-    `&outputsize=${outputsize}` +
-    `&timezone=UTC` +
-    `&apikey=${encodeURIComponent(twelveDataKey)}`;
-
-  try {
-    const { data } = await fetchJsonWithDetails<TwelveDataTimeSeriesResponse>(url, 12_000);
-    if (data.status === 'error' || (data.code && data.code >= 400)) {
-      throw new Error(
-        redactSecrets(
-          data.message || 'Twelve Data denied or returned an error for XAU/USD.',
-          allSecretValues(),
-        ),
-      );
-    }
-
-    const nowMs = Date.now();
-    const parsed = parseTwelveDataCandles(data, nowMs, 2);
-    if (parsed.length === 0) {
-      throw new Error('Twelve Data returned zero valid XAU/USD 5M candles.');
-    }
-
-    state.goldCandles5M = mergeCandles(state.goldCandles5M, parsed, nowMs);
-    const closed = state.goldCandles5M.filter((c) => c.closed);
-    if (closed.length < 15) {
-      state.goldHealthy = false;
-      state.goldError = `Insufficient closed XAU/USD 5M candles received (${closed.length}).`;
-      return;
-    }
-
-    const latestClosed = closed[closed.length - 1];
-    state.goldSpotPrice = latestClosed.close;
-    state.goldLastUpdatedIso = new Date(latestClosed.closeTime).toISOString();
-    state.goldHealthy = true;
-    state.goldError = undefined;
-  } catch (err) {
-    const msg = redactSecrets(
-      err instanceof Error ? err.message : 'Failed to fetch XAU/USD 5M candles from Twelve Data.',
-      allSecretValues(),
-    );
-    state.goldHealthy = false;
-    state.goldError = msg;
-    // Never substitute another price or mask plan errors
-    console.warn('[ATLAS][TwelveData XAU/USD]', msg);
-  }
-}
-
-async function fetchUsdCadHourly(): Promise<void> {
-  const { twelveDataKey } = getSecrets();
-  state.lastUsdcadRunIso = new Date().toISOString();
-  if (!twelveDataKey) {
-    state.usdcadRate = null;
-    state.usdcadError = 'TWELVEDATA_KEY is not configured in server secrets.';
-    return;
-  }
-
-  const slot = twelveDataLimiter.consume();
-  if (!slot.ok) {
-    state.usdcadError = slot.reason;
-    return;
-  }
-
-  const url =
-    `https://api.twelvedata.com/exchange_rate` +
-    `?symbol=${encodeURIComponent('USD/CAD')}` +
-    `&timezone=UTC` +
-    `&apikey=${encodeURIComponent(twelveDataKey)}`;
-
-  try {
-    const { data } = await fetchJsonWithDetails<TwelveDataExchangeRateResponse>(url, 10_000);
-    if (data.status === 'error' || (data.code && data.code >= 400)) {
-      throw new Error(redactSecrets(data.message || 'Twelve Data USD/CAD error.', allSecretValues()));
-    }
-    if (typeof data.rate !== 'number' || !Number.isFinite(data.rate) || data.rate <= 0) {
-      throw new Error('Twelve Data returned an invalid USD/CAD rate.');
-    }
-
-    state.usdcadRate = round5(data.rate);
-    const tsMs =
-      typeof data.timestamp === 'number' && Number.isFinite(data.timestamp)
-        ? data.timestamp * 1000
-        : Date.now();
-    state.usdcadLastUpdatedIso = new Date(tsMs).toISOString();
-    state.usdcadError = undefined;
-  } catch (err) {
-    const msg = redactSecrets(
-      err instanceof Error ? err.message : 'Failed to fetch USD/CAD rate from Twelve Data.',
-      allSecretValues(),
-    );
-    state.usdcadError = msg;
-    console.warn('[ATLAS][TwelveData USD/CAD]', msg);
-  }
-}
-
-async function fetchBiquoteCalendar(): Promise<void> {
+async function fetchBiquoteCalendar(): Promise<boolean> {
   const nowMs = Date.now();
   state.lastCalendarRunIso = new Date(nowMs).toISOString();
 
-  if (
-    state.calendarSource === 'BIQUOTE' &&
-    state.calendarHealthy &&
-    nowMs - state.bqLastFetchMs < BIQUOTE_MIN_INTERVAL_MS
-  ) {
-    state.calendarError = undefined;
-    return;
+  if (nowMs < state.bqBackoffUntilMs) {
+    state.calendarNote = `Rate-limit cooldown until ${new Date(state.bqBackoffUntilMs).toISOString().slice(11, 19)} UTC.`;
+    return false;
+  }
+
+  if (state.bqLastFetchMs > 0 && nowMs - state.bqLastFetchMs < BIQUOTE_MIN_INTERVAL_MS) {
+    return false;
   }
 
   try {
-    const fromDate = formatDateYmdUtc(nowMs - 6 * ONE_HOUR_MS);
-    const { data } = await fetchJsonWithDetails<BiquoteEventRaw[]>(
-      `${BIQUOTE_CALENDAR_URL}?from=${fromDate}`,
-      10_000,
-    );
+    const { data } = await fetchJsonWithDetails<BiquoteEventRaw[]>(BIQUOTE_CALENDAR_URL, 12_000);
     if (!Array.isArray(data)) {
       throw new Error('Unexpected Biquote calendar JSON format.');
     }
 
+    const parsed = parseBiquoteCalendarEvents(data, nowMs);
+    let changed = parsed.length !== state.events.length;
+
+    if (!state.calendarActualsSeeded) {
+      for (const evt of parsed) {
+        if (evt.actual) seenEventActuals.set(evt.id, evt.actual);
+      }
+      state.calendarActualsSeeded = true;
+      changed = true;
+    } else {
+      for (const evt of parsed) {
+        if (evt.actual && seenEventActuals.get(evt.id) !== evt.actual) {
+          seenEventActuals.set(evt.id, evt.actual);
+          changed = true;
+          pushAppNotification({
+            symbol: evt.currency === 'EUR' ? 'EUR/USD' : 'USD PAIRS',
+            type: 'NEWS',
+            title: `DATA RELEASE · ${evt.currency}`,
+            message: `${evt.title}: Actual ${evt.actual}${evt.forecast ? ` vs Forecast ${evt.forecast}` : ''}`,
+            dedupeKey: `actual|${evt.id}|${evt.actual}`,
+          });
+        }
+      }
+    }
+
     state.bqLastFetchMs = nowMs;
     state.bqCachedRawCount = data.length;
-    state.events = parseBiquoteCalendarEvents(data, nowMs);
+    state.events = parsed;
     state.calendarLastUpdatedIso = new Date(nowMs).toISOString();
     state.calendarHealthy = true;
     state.calendarSource = 'BIQUOTE';
     state.calendarError = undefined;
     state.calendarNote = undefined;
+    checkNewsWindowAlerts(nowMs);
+    return changed;
   } catch (err) {
+    const httpStatus = (err as { httpStatus?: number }).httpStatus;
+    if (httpStatus === 429) {
+      state.bqBackoffUntilMs = nowMs + BIQUOTE_429_BACKOFF_MS;
+    }
     const bqMsg = redactSecrets(
       err instanceof Error ? err.message : 'Failed to fetch Biquote calendar.',
       allSecretValues(),
@@ -752,17 +621,22 @@ async function fetchBiquoteCalendar(): Promise<void> {
     state.calendarSource = null;
     state.calendarNote = undefined;
     state.calendarError = bqMsg;
+    return true;
   }
 }
 
-async function fetchFinnhubHeadlines(): Promise<void> {
+async function fetchFinnhubHeadlines(): Promise<boolean> {
   const { finnhubKey } = getSecrets();
   const nowMs = Date.now();
   state.lastHeadlinesRunIso = new Date(nowMs).toISOString();
   if (!finnhubKey) {
     state.headlinesHealthy = false;
     state.headlinesError = 'FINNHUB_KEY is not configured in server secrets.';
-    return;
+    return false;
+  }
+
+  if (nowMs < state.fhBackoffUntilMs) {
+    return false;
   }
 
   const forexUrl =
@@ -794,13 +668,58 @@ async function fetchFinnhubHeadlines(): Promise<void> {
       generalRes && Array.isArray(generalRes.data)
         ? parseFinnhubHeadlines(generalRes.data, 60)
         : [];
+    const goldItems = filterGoldHeadlines([...allForexPool, ...generalPool], 12);
+
+    let hasNew = false;
+    const candidatePool = [...forexItems, ...goldItems, ...generalPool.slice(0, 15)];
+
+    if (!state.headlinesSeeded) {
+      for (const item of candidatePool) {
+        seenHeadlineTitles.add(item.title.toLowerCase());
+      }
+      state.headlinesSeeded = true;
+      hasNew = true;
+    } else {
+      for (const item of candidatePool) {
+        const key = item.title.toLowerCase();
+        if (seenHeadlineTitles.has(key)) continue;
+        seenHeadlineTitles.add(key);
+
+        const isGold = GOLD_HEADLINE_PATTERN.test(`${item.title} ${item.summary}`);
+        const isForex = forexItems.some((f) => f.title.toLowerCase() === key);
+        const isMoving = isMarketMovingHeadline(item);
+
+        // Alert immediately on any new Forex, Gold, or high-impact market-moving update
+        if (isForex || isGold || isMoving) {
+          hasNew = true;
+          pushAppNotification({
+            symbol: isGold ? 'XAU/USD' : isForex ? 'EUR/USD' : 'MARKET',
+            type: 'NEWS',
+            title: isMoving ? 'BREAKING Market Update' : `New ${isGold ? 'Gold' : 'Forex'} Headline`,
+            message: `${item.title} (${item.source})`,
+            dedupeKey: `hl|${key.slice(0, 100)}`,
+          });
+        }
+      }
+      // Keep seen set bounded
+      if (seenHeadlineTitles.size > 500) {
+        const keep = Array.from(seenHeadlineTitles).slice(-300);
+        seenHeadlineTitles.clear();
+        for (const k of keep) seenHeadlineTitles.add(k);
+      }
+    }
 
     state.headlines = forexItems;
-    state.goldHeadlines = filterGoldHeadlines([...allForexPool, ...generalPool], 12);
+    state.goldHeadlines = goldItems;
     state.headlinesLastUpdatedIso = new Date(nowMs).toISOString();
     state.headlinesHealthy = true;
     state.headlinesError = undefined;
+    return hasNew;
   } catch (err) {
+    const httpStatus = (err as { httpStatus?: number }).httpStatus;
+    if (httpStatus === 429) {
+      state.fhBackoffUntilMs = nowMs + FINNHUB_429_BACKOFF_MS;
+    }
     const msg = redactSecrets(
       err instanceof Error ? err.message : 'Failed to fetch Finnhub forex news.',
       allSecretValues(),
@@ -808,323 +727,231 @@ async function fetchFinnhubHeadlines(): Promise<void> {
     state.headlinesHealthy = false;
     state.headlinesError = msg;
     console.warn('[ATLAS][Finnhub News]', msg);
+    return false;
+  }
+}
+
+async function fetchMarketWatchHeadlines(): Promise<boolean> {
+  const nowMs = Date.now();
+  state.lastMarketWatchRunIso = new Date(nowMs).toISOString();
+
+  try {
+    const responses = await Promise.all(
+      MARKETWATCH_RSS_FEEDS.map(async (feed) => {
+        try {
+          const { text } = await fetchTextWithTimeout(feed.url, 10_000);
+          return parseMarketWatchRss(text, feed.label, nowMs, 10);
+        } catch {
+          return [] as HeadlineItem[];
+        }
+      }),
+    );
+
+    const combined: HeadlineItem[] = [];
+    const seen = new Set<string>();
+    for (const batch of responses) {
+      for (const item of batch) {
+        const key = item.title.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        combined.push(item);
+      }
+    }
+    combined.sort((a, b) => Date.parse(b.time) - Date.parse(a.time));
+    const top = combined.slice(0, 12);
+
+    if (top.length === 0) {
+      throw new Error('MarketWatch RSS returned no recent items.');
+    }
+
+    let hasNew = false;
+    if (!state.marketWatchSeeded) {
+      for (const item of top) {
+        seenMarketWatchTitles.add(item.title.toLowerCase());
+      }
+      state.marketWatchSeeded = true;
+      hasNew = true;
+    } else {
+      for (const item of top) {
+        const key = item.title.toLowerCase();
+        if (seenMarketWatchTitles.has(key)) continue;
+        seenMarketWatchTitles.add(key);
+        hasNew = true;
+
+        if (isMarketMovingHeadline(item)) {
+          const isGold = GOLD_HEADLINE_PATTERN.test(`${item.title} ${item.summary}`);
+          pushAppNotification({
+            symbol: isGold ? 'XAU/USD' : 'MARKET',
+            type: 'NEWS',
+            title: 'MarketWatch Breaking News',
+            message: `${item.title} (${item.source})`,
+            dedupeKey: `mw|${key.slice(0, 100)}`,
+          });
+        }
+      }
+      if (seenMarketWatchTitles.size > 400) {
+        const keep = Array.from(seenMarketWatchTitles).slice(-250);
+        seenMarketWatchTitles.clear();
+        for (const k of keep) seenMarketWatchTitles.add(k);
+      }
+    }
+
+    state.marketWatchHeadlines = top;
+    state.marketWatchLastUpdatedIso = new Date(nowMs).toISOString();
+    state.marketWatchHealthy = true;
+    state.marketWatchError = undefined;
+    return hasNew;
+  } catch (err) {
+    const msg = redactSecrets(
+      err instanceof Error ? err.message : 'Failed to fetch MarketWatch RSS feeds.',
+      allSecretValues(),
+    );
+    state.marketWatchHealthy = false;
+    state.marketWatchError = msg;
+    console.warn('[ATLAS][MarketWatch RSS]', msg);
+    return false;
   }
 }
 
 let inFlightRefresh: Promise<void> | null = null;
-let fiveMinTimer: NodeJS.Timeout | null = null;
-let goldStaggerTimer: NodeJS.Timeout | null = null;
-let usdcadTimer: NodeJS.Timeout | null = null;
 let calendarTimer: NodeJS.Timeout | null = null;
 let headlinesTimer: NodeJS.Timeout | null = null;
+let marketWatchTimer: NodeJS.Timeout | null = null;
+let newsAlertTimer: NodeJS.Timeout | null = null;
 
-function computeNext5MRunMs(nowMs = Date.now()): number {
-  const nextBoundary = Math.ceil((nowMs + 1000) / FIVE_MIN_MS) * FIVE_MIN_MS;
-  return nextBoundary + POST_CLOSE_DELAY_MS;
-}
-
-export async function runScheduledCycle(options: {
-  includeBackfill?: boolean;
-  includeUsdcad?: boolean;
-  includeCalendar?: boolean;
-  includeHeadlines?: boolean;
-} = {}): Promise<void> {
+export async function refreshLiveFeeds(): Promise<void> {
   if (inFlightRefresh) return inFlightRefresh;
-
   inFlightRefresh = (async () => {
     try {
-      const tasks: Array<Promise<void>> = [
-        fetchEurUsd5M(Boolean(options.includeBackfill)),
-      ];
-      if (options.includeUsdcad) tasks.push(fetchUsdCadHourly());
-      if (options.includeCalendar) tasks.push(fetchBiquoteCalendar());
-      if (options.includeHeadlines) tasks.push(fetchFinnhubHeadlines());
-      await Promise.all(tasks);
-
-      // Fetch XAU/USD right after (same cycle, well under 7 req/min limit)
-      await fetchXauUsd5M(Boolean(options.includeBackfill));
-
-      state.lastRunIso = new Date().toISOString();
+      await Promise.all([
+        fetchBiquoteCalendar(),
+        fetchFinnhubHeadlines(),
+        fetchMarketWatchHeadlines(),
+      ]);
+      state.nextCheckIso = new Date(Date.now() + HEADLINES_REFRESH_MS).toISOString();
       emitSnapshotUpdate();
     } finally {
       inFlightRefresh = null;
     }
   })();
-
   return inFlightRefresh;
 }
 
-function scheduleNext5MFetch(): void {
-  const nowMs = Date.now();
-  const targetMs = computeNext5MRunMs(nowMs);
-  state.nextRunIso = new Date(targetMs).toISOString();
-  const delay = Math.max(2_000, targetMs - nowMs);
-
-  fiveMinTimer = setTimeout(() => {
-    void fetchEurUsd5M(false).then(() => emitSnapshotUpdate());
-    goldStaggerTimer = setTimeout(() => {
-      void fetchXauUsd5M(false).then(() => {
-        state.lastRunIso = new Date().toISOString();
-        emitSnapshotUpdate();
-      });
-    }, GOLD_STAGGER_MS);
-    goldStaggerTimer.unref?.();
-
-    if (state.usdcadRate === null) void fetchUsdCadHourly();
-    if (!state.calendarHealthy) void fetchBiquoteCalendar();
-    if (!state.headlinesHealthy) void fetchFinnhubHeadlines();
-
-    if (state.schedulerActive) scheduleNext5MFetch();
-  }, delay);
-  fiveMinTimer.unref?.();
-}
-
-export function startMarketScheduler(): void {
+export function startFeedScheduler(): void {
   if (state.schedulerActive) return;
   state.schedulerActive = true;
 
-  // Initial boot refresh (EUR/USD + XAU/USD + USD/CAD = 3 Twelve Data calls, under 8/min)
-  void runScheduledCycle({
-    includeBackfill: true,
-    includeUsdcad: true,
-    includeCalendar: true,
-    includeHeadlines: true,
-  });
-
-  scheduleNext5MFetch();
-
-  usdcadTimer = setInterval(() => {
-    void fetchUsdCadHourly().then(() => emitSnapshotUpdate());
-  }, ONE_HOUR_MS);
-  usdcadTimer.unref?.();
+  void refreshLiveFeeds();
 
   calendarTimer = setInterval(() => {
-    void fetchBiquoteCalendar().then(() => emitSnapshotUpdate());
+    void fetchBiquoteCalendar().then((changed) => {
+      if (changed) emitSnapshotUpdate();
+    });
   }, CALENDAR_REFRESH_MS);
   calendarTimer.unref?.();
 
+  // Fast 15s breaking-news scan (8 req/min total across forex+general, safely under Finnhub's 60/min free cap)
   headlinesTimer = setInterval(() => {
-    void fetchFinnhubHeadlines().then(() => emitSnapshotUpdate());
+    void fetchFinnhubHeadlines().then((hasNew) => {
+      state.nextCheckIso = new Date(Date.now() + HEADLINES_REFRESH_MS).toISOString();
+      if (hasNew) emitSnapshotUpdate();
+    });
   }, HEADLINES_REFRESH_MS);
   headlinesTimer.unref?.();
+
+  // Live MarketWatch RSS polling every 60s (Top Stories + Breaking News Bulletins)
+  marketWatchTimer = setInterval(() => {
+    void fetchMarketWatchHeadlines().then((hasNew) => {
+      if (hasNew) emitSnapshotUpdate();
+    });
+  }, MARKETWATCH_REFRESH_MS);
+  marketWatchTimer.unref?.();
+
+  // Check cached high-impact calendar events every 5s for upcoming 30-min news alerts (0 external calls)
+  newsAlertTimer = setInterval(() => {
+    checkNewsWindowAlerts(Date.now());
+  }, FIVE_SEC_MS);
+  newsAlertTimer.unref?.();
 }
 
-export function stopMarketScheduler(): void {
+export function stopFeedScheduler(): void {
   state.schedulerActive = false;
-  if (fiveMinTimer) clearTimeout(fiveMinTimer);
-  if (goldStaggerTimer) clearTimeout(goldStaggerTimer);
-  if (usdcadTimer) clearInterval(usdcadTimer);
   if (calendarTimer) clearInterval(calendarTimer);
   if (headlinesTimer) clearInterval(headlinesTimer);
-  fiveMinTimer = null;
-  goldStaggerTimer = null;
-  usdcadTimer = null;
+  if (marketWatchTimer) clearInterval(marketWatchTimer);
+  if (newsAlertTimer) clearInterval(newsAlertTimer);
   calendarTimer = null;
   headlinesTimer = null;
+  marketWatchTimer = null;
+  newsAlertTimer = null;
 }
 
-export function getSchedulerStatus(): SchedulerStatus {
-  return {
-    active: state.schedulerActive,
-    lastRunIso: state.lastRunIso,
-    nextRunIso: state.nextRunIso,
-    lastUsdcadRunIso: state.lastUsdcadRunIso,
-    lastCalendarRunIso: state.lastCalendarRunIso,
-    lastHeadlinesRunIso: state.lastHeadlinesRunIso,
-    intervalNote: 'EUR/USD & XAU/USD 5M staggered (~600/day total) · USD/CAD hourly · Calendar 30m · News 15m',
-  };
-}
-
-/**
- * Returns the latest server-computed snapshot derived strictly from closed 5M candles.
- * Never invents fallback prices, USD/CAD rates, events, or headlines.
- */
-export function getCurrentMarketSnapshot(params?: {
-  spreadPips?: number | null;
-  commissionPips?: number | null;
-  volumeMin?: number | null;
-  volumeStep?: number | null;
-}): MarketSnapshotPayload {
+export function getCurrentFeedsSnapshot(): FeedsSnapshotPayload {
   const nowMs = Date.now();
-  const closed5M = state.candles5M
-    .map((c) => ({ ...c, closed: c.closeTime <= nowMs }))
-    .filter((c) => c.closed);
-
-  // Build 15M, 1H, and 4H strictly from closed 5M candles
-  const candles15M = aggregate5MCandles(closed5M, FIFTEEN_MIN_MS, nowMs);
-  const candles1H = aggregate5MCandles(closed5M, ONE_HOUR_MS, nowMs);
-  const candles4H = aggregate5MCandles(closed5M, FOUR_HOUR_MS, nowMs);
-
-  const spreadPips = params?.spreadPips ?? null;
-  const commissionPips = params?.commissionPips ?? null;
-  const volumeMin = params?.volumeMin ?? null;
-  const volumeStep = params?.volumeStep ?? null;
+  const goldEvents = state.events.filter((e) => e.currency === 'USD');
+  const eurUsdNearestEvent = state.calendarHealthy ? findNearbyHighImpactNews(state.events, nowMs) : null;
+  const goldNearestEvent = state.calendarHealthy ? findNearbyHighImpactUsdNews(goldEvents, nowMs) : null;
 
   return {
-    dataSource: 'TWELVE DATA',
-    priceLabel: PRICE_LABEL,
-    feedLabel: 'Twelve Data (EUR/USD 5M UTC · USD/CAD hourly) · Biquote Calendar · Finnhub News',
-    pricesError: state.pricesError,
-    usdcadError: state.usdcadError,
-    calendarError: state.calendarError,
-    calendarSource: state.calendarSource,
-    calendarNote: state.calendarNote,
-    headlinesError: state.headlinesError,
-    currentSpotPrice: state.currentSpotPrice,
-    symbolSpec: {
-      ...EURUSD_SYMBOL_SPEC,
-      volumeMin,
-      volumeStep,
-    },
     nowIso: new Date(nowMs).toISOString(),
-    lastUpdatedIso: state.pricesLastUpdatedIso,
-    usdcadLastUpdatedIso: state.usdcadLastUpdatedIso,
-    calendarLastUpdatedIso: state.calendarLastUpdatedIso,
-    headlinesLastUpdatedIso: state.headlinesLastUpdatedIso,
-    feedHealthy: state.pricesHealthy && closed5M.length >= 10,
+    calendarSource: state.calendarSource,
     calendarHealthy: state.calendarHealthy,
+    calendarError: state.calendarError,
+    calendarNote: state.calendarNote,
+    calendarLastUpdatedIso: state.calendarLastUpdatedIso,
     headlinesHealthy: state.headlinesHealthy,
-    spreadPips,
-    commissionPips,
-    usdcadRate: state.usdcadRate,
-    candles: {
-      '5M': closed5M.slice(-160),
-      '15M': candles15M.slice(-240),
-      '1H': candles1H.slice(-240),
-      '4H': candles4H.slice(-120),
-    },
+    headlinesError: state.headlinesError,
+    headlinesLastUpdatedIso: state.headlinesLastUpdatedIso,
+    marketWatchHealthy: state.marketWatchHealthy,
+    marketWatchError: state.marketWatchError,
+    marketWatchLastUpdatedIso: state.marketWatchLastUpdatedIso,
     events: state.events,
+    goldEvents,
     headlines: state.headlines,
-    rateLimit: twelveDataLimiter.getStatus(nowMs),
-    scheduler: getSchedulerStatus(),
-  };
-}
-
-/**
- * Returns the latest server-computed XAU/USD (gold) snapshot built strictly from closed 5M candles.
- * Never substitutes another price if Twelve Data denies XAU/USD.
- */
-export function getCurrentGoldSnapshot(): GoldSnapshotPayload {
-  const nowMs = Date.now();
-  const closed5M = state.goldCandles5M
-    .map((c) => ({ ...c, closed: c.closeTime <= nowMs }))
-    .filter((c) => c.closed);
-
-  const candles15M = aggregate5MCandles(closed5M, FIFTEEN_MIN_MS, nowMs);
-  const candles1H = aggregate5MCandles(closed5M, ONE_HOUR_MS, nowMs);
-  const candles4H = aggregate5MCandles(closed5M, FOUR_HOUR_MS, nowMs);
-
-  const usdHighImpactEvents = state.events.filter(
-    (e) => e.impact === 'HIGH' && e.currency === 'USD',
-  );
-
-  return {
-    market: 'XAUUSD',
-    dataSource: 'TWELVE DATA',
-    priceLabel: PRICE_LABEL,
-    feedLabel: 'Twelve Data (XAU/USD 5M UTC · USD/CAD hourly) · Biquote USD Events · Finnhub Gold News',
-    pricesError: state.goldError,
-    usdcadError: state.usdcadError,
-    calendarError: state.calendarError,
-    calendarSource: state.calendarSource,
-    calendarNote: state.calendarNote,
-    headlinesError: state.headlinesError,
-    currentSpotPrice: state.goldSpotPrice,
-    nowIso: new Date(nowMs).toISOString(),
-    lastUpdatedIso: state.goldLastUpdatedIso,
-    usdcadLastUpdatedIso: state.usdcadLastUpdatedIso,
-    calendarLastUpdatedIso: state.calendarLastUpdatedIso,
-    headlinesLastUpdatedIso: state.headlinesLastUpdatedIso,
-    feedHealthy: state.goldHealthy && closed5M.length >= 15,
-    calendarHealthy: state.calendarHealthy,
-    headlinesHealthy: state.headlinesHealthy,
-    usdcadRate: state.usdcadRate,
-    candles: {
-      '5M': closed5M.slice(-160),
-      '15M': candles15M.slice(-240),
-      '1H': candles1H.slice(-240),
-      '4H': candles4H.slice(-120),
+    goldHeadlines: state.goldHeadlines,
+    marketWatchHeadlines: state.marketWatchHeadlines,
+    eurUsdNewsBlocked: Boolean(eurUsdNearestEvent),
+    eurUsdNearestEvent,
+    goldNewsBlocked: Boolean(goldNearestEvent),
+    goldNearestEvent,
+    scheduler: {
+      active: state.schedulerActive,
+      lastCalendarRunIso: state.lastCalendarRunIso,
+      lastHeadlinesRunIso: state.lastHeadlinesRunIso,
+      lastMarketWatchRunIso: state.lastMarketWatchRunIso,
+      nextCheckIso: state.nextCheckIso,
+      intervalNote: 'Finnhub 15s · MarketWatch 60s · Calendar 2m · News check 5s · TradingView live',
     },
-    events: usdHighImpactEvents,
-    headlines: state.goldHeadlines,
-    rateLimit: twelveDataLimiter.getStatus(nowMs),
-    scheduler: getSchedulerStatus(),
   };
 }
 
-/**
- * Live diagnostic check for each upstream source. Never leaks secrets or fakes pass results.
- */
 export async function testAllConnections(): Promise<ConnectionsTestResponse> {
   const checkedAtIso = new Date().toISOString();
-  const { twelveDataKey, finnhubKey, geminiKey } = getSecrets();
+  const { finnhubKey, geminiKey } = getSecrets();
 
-  const checkTwelveData = async (): Promise<ConnectionCheckResult> => {
+  const checkBiquote = async (): Promise<ConnectionCheckResult> => {
     const start = Date.now();
-    if (!twelveDataKey) {
-      return {
-        source: 'twelvedata',
-        label: 'Twelve Data (Prices & USD/CAD)',
-        ok: false,
-        configured: false,
-        httpStatus: null,
-        latencyMs: null,
-        message: 'Missing server secret TWELVEDATA_KEY. Add it in Settings → Secrets.',
-        checkedAtIso,
-      };
-    }
-
-    const slot = twelveDataLimiter.consume();
-    if (!slot.ok) {
-      return {
-        source: 'twelvedata',
-        label: 'Twelve Data (Prices & USD/CAD)',
-        ok: false,
-        configured: true,
-        httpStatus: 429,
-        latencyMs: null,
-        message: slot.reason ?? 'Rate limit budget reached.',
-        checkedAtIso,
-      };
-    }
-
     try {
-      const url =
-        `https://api.twelvedata.com/time_series` +
-        `?symbol=${encodeURIComponent('EUR/USD')}` +
-        `&interval=5min&outputsize=1&timezone=UTC` +
-        `&apikey=${encodeURIComponent(twelveDataKey)}`;
-      const { status, data } = await fetchJsonWithDetails<TwelveDataTimeSeriesResponse>(url, 10_000);
-      if (data.status === 'error' || (data.code && data.code >= 400)) {
-        return {
-          source: 'twelvedata',
-          label: 'Twelve Data (Prices & USD/CAD)',
-          ok: false,
-          configured: true,
-          httpStatus: data.code ?? status,
-          latencyMs: Date.now() - start,
-          message: redactSecrets(data.message || 'Twelve Data returned an error.', allSecretValues()),
-          checkedAtIso,
-        };
-      }
-      const latest = data.values?.[0]?.datetime;
+      const { status, data } = await fetchJsonWithDetails<BiquoteEventRaw[]>(BIQUOTE_CALENDAR_URL, 10_000);
+      const count = Array.isArray(data) ? data.length : 0;
+      const high = Array.isArray(data) ? parseBiquoteCalendarEvents(data, Date.now()).length : 0;
       return {
-        source: 'twelvedata',
-        label: 'Twelve Data (Prices & USD/CAD)',
-        ok: Boolean(latest),
+        source: 'biquote',
+        label: 'Biquote (Economic Calendar)',
+        ok: Array.isArray(data),
         configured: true,
         httpStatus: status,
         latencyMs: Date.now() - start,
-        message: latest
-          ? `Connected. Latest 5M candle: ${latest} UTC.`
-          : 'Responded HTTP 200 but returned no candle values.',
+        message: Array.isArray(data)
+          ? `Connected. ${high} high-impact EUR/USD events parsed from ${count} calendar rows.`
+          : 'Unexpected Biquote JSON response.',
         checkedAtIso,
       };
     } catch (err) {
       const httpStatus = (err as { httpStatus?: number }).httpStatus ?? null;
       return {
-        source: 'twelvedata',
-        label: 'Twelve Data (Prices & USD/CAD)',
+        source: 'biquote',
+        label: 'Biquote (Economic Calendar)',
         ok: false,
         configured: true,
         httpStatus,
@@ -1136,53 +963,40 @@ export async function testAllConnections(): Promise<ConnectionsTestResponse> {
   };
 
   const checkFinnhub = async (): Promise<ConnectionCheckResult> => {
-    const start = Date.now();
     if (!finnhubKey) {
       return {
         source: 'finnhub',
-        label: 'Finnhub (Forex Headlines)',
+        label: 'Finnhub (Forex & Gold Headlines)',
         ok: false,
         configured: false,
         httpStatus: null,
         latencyMs: null,
-        message: 'Missing server secret FINNHUB_KEY. Add it in Settings → Secrets.',
+        message: 'FINNHUB_KEY is not configured in Settings > Secrets.',
         checkedAtIso,
       };
     }
+    const start = Date.now();
     try {
       const url = `https://finnhub.io/api/v1/news?category=forex&token=${encodeURIComponent(finnhubKey)}`;
-      const { status, data } = await fetchJsonWithDetails<FinnhubNewsItemRaw[] | Record<string, unknown>>(url, 10_000);
-      if (!Array.isArray(data)) {
-        const msg =
-          typeof data === 'object' && data !== null
-            ? String(data.error ?? data.message ?? 'Unexpected Finnhub response.')
-            : 'Unexpected Finnhub response.';
-        return {
-          source: 'finnhub',
-          label: 'Finnhub (Forex Headlines)',
-          ok: false,
-          configured: true,
-          httpStatus: status,
-          latencyMs: Date.now() - start,
-          message: redactSecrets(msg, allSecretValues()),
-          checkedAtIso,
-        };
-      }
+      const { status, data } = await fetchJsonWithDetails<FinnhubNewsItemRaw[]>(url, 10_000);
+      const count = Array.isArray(data) ? data.length : 0;
       return {
         source: 'finnhub',
-        label: 'Finnhub (Forex Headlines)',
-        ok: true,
+        label: 'Finnhub (Forex & Gold Headlines)',
+        ok: Array.isArray(data),
         configured: true,
         httpStatus: status,
         latencyMs: Date.now() - start,
-        message: `Connected. Returned ${data.length} forex news item(s).`,
+        message: Array.isArray(data)
+          ? `Connected. Received ${count} live forex headlines.`
+          : 'Unexpected Finnhub response format.',
         checkedAtIso,
       };
     } catch (err) {
       const httpStatus = (err as { httpStatus?: number }).httpStatus ?? null;
       return {
         source: 'finnhub',
-        label: 'Finnhub (Forex Headlines)',
+        label: 'Finnhub (Forex & Gold Headlines)',
         ok: false,
         configured: true,
         httpStatus,
@@ -1197,172 +1011,67 @@ export async function testAllConnections(): Promise<ConnectionsTestResponse> {
     if (!geminiKey) {
       return {
         source: 'gemini',
-        label: 'Gemini (Headline Summary Only)',
+        label: 'Gemini (Headline Summaries)',
         ok: false,
         configured: false,
         httpStatus: null,
         latencyMs: null,
-        message: 'Missing server secret GEMINI_API_KEY.',
+        message: 'GEMINI_API_KEY is not configured in Settings > Secrets.',
         checkedAtIso,
       };
     }
-    return {
-      source: 'gemini',
-      label: 'Gemini (Headline Summary Only)',
-      ok: true,
-      configured: true,
-      httpStatus: null,
-      latencyMs: null,
-      message: 'Server key configured (only used when you tap Summarize news).',
-      checkedAtIso,
-    };
-  };
-
-  const checkTwelveDataXauUsd = async (): Promise<ConnectionCheckResult> => {
     const start = Date.now();
-    if (!twelveDataKey) {
-      return {
-        source: 'twelvedata_xauusd',
-        label: 'Twelve Data (XAU/USD Gold)',
-        ok: false,
-        configured: false,
-        httpStatus: null,
-        latencyMs: null,
-        message: 'Missing server secret TWELVEDATA_KEY. Add it in Settings → Secrets.',
-        checkedAtIso,
-      };
-    }
-
-    const slot = twelveDataLimiter.consume();
-    if (!slot.ok) {
-      return {
-        source: 'twelvedata_xauusd',
-        label: 'Twelve Data (XAU/USD Gold)',
-        ok: false,
-        configured: true,
-        httpStatus: 429,
-        latencyMs: null,
-        message: slot.reason ?? 'Rate limit budget reached.',
-        checkedAtIso,
-      };
-    }
-
     try {
-      const url =
-        `https://api.twelvedata.com/time_series` +
-        `?symbol=${encodeURIComponent('XAU/USD')}` +
-        `&interval=5min&outputsize=1&timezone=UTC` +
-        `&apikey=${encodeURIComponent(twelveDataKey)}`;
-      const { status, data } = await fetchJsonWithDetails<TwelveDataTimeSeriesResponse>(url, 10_000);
-      if (data.status === 'error' || (data.code && data.code >= 400)) {
-        return {
-          source: 'twelvedata_xauusd',
-          label: 'Twelve Data (XAU/USD Gold)',
-          ok: false,
-          configured: true,
-          httpStatus: data.code ?? status,
-          latencyMs: Date.now() - start,
-          message: redactSecrets(
-            data.message || 'Twelve Data denied XAU/USD on your plan.',
-            allSecretValues(),
-          ),
-          checkedAtIso,
-        };
-      }
-      const latest = data.values?.[0]?.datetime;
+      const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(geminiKey)}`;
+      const { status } = await fetchJsonWithDetails<Record<string, unknown>>(url, 10_000);
       return {
-        source: 'twelvedata_xauusd',
-        label: 'Twelve Data (XAU/USD Gold)',
-        ok: Boolean(latest),
+        source: 'gemini',
+        label: 'Gemini (Headline Summaries)',
+        ok: status >= 200 && status < 300,
         configured: true,
         httpStatus: status,
         latencyMs: Date.now() - start,
-        message: latest
-          ? `Connected. Latest XAU/USD 5M candle: ${latest} UTC.`
-          : 'Responded HTTP 200 but returned no XAU/USD candle values.',
+        message: 'Connected. Key valid for read-only headline summaries.',
         checkedAtIso,
       };
     } catch (err) {
       const httpStatus = (err as { httpStatus?: number }).httpStatus ?? null;
       return {
-        source: 'twelvedata_xauusd',
-        label: 'Twelve Data (XAU/USD Gold)',
+        source: 'gemini',
+        label: 'Gemini (Headline Summaries)',
         ok: false,
         configured: true,
         httpStatus,
         latencyMs: Date.now() - start,
-        message: redactSecrets(
-          err instanceof Error ? err.message : 'XAU/USD connection failed.',
-          allSecretValues(),
-        ),
+        message: redactSecrets(err instanceof Error ? err.message : 'Connection failed.', allSecretValues()),
         checkedAtIso,
       };
     }
   };
 
-  const checkBiquote = async (): Promise<ConnectionCheckResult> => {
+  const checkMarketWatch = async (): Promise<ConnectionCheckResult> => {
     const start = Date.now();
-    const nowMs = Date.now();
-    if (
-      state.calendarSource === 'BIQUOTE' &&
-      state.calendarHealthy &&
-      nowMs - state.bqLastFetchMs < 5 * 60 * 1000
-    ) {
-      return {
-        source: 'biquote',
-        label: 'Biquote (Economic Calendar)',
-        ok: true,
-        configured: true,
-        httpStatus: 200,
-        latencyMs: 0,
-        message: `Connected (cached). ${state.bqCachedRawCount} row(s), ${state.events.length} high-impact EUR/USD.`,
-        checkedAtIso,
-      };
-    }
-
     try {
-      const fromDate = formatDateYmdUtc(nowMs - 6 * ONE_HOUR_MS);
-      const { status, data } = await fetchJsonWithDetails<BiquoteEventRaw[]>(
-        `${BIQUOTE_CALENDAR_URL}?from=${fromDate}`,
-        10_000,
-      );
-      if (!Array.isArray(data)) {
-        return {
-          source: 'biquote',
-          label: 'Biquote (Economic Calendar)',
-          ok: false,
-          configured: true,
-          httpStatus: status,
-          latencyMs: Date.now() - start,
-          message: 'Unexpected response format from Biquote calendar.',
-          checkedAtIso,
-        };
-      }
-      const parsed = parseBiquoteCalendarEvents(data, nowMs);
-      state.bqLastFetchMs = nowMs;
-      state.bqCachedRawCount = data.length;
-      if (!state.calendarHealthy || state.calendarSource === 'BIQUOTE') {
-        state.events = parsed;
-        state.calendarLastUpdatedIso = new Date(nowMs).toISOString();
-        state.calendarHealthy = true;
-        state.calendarSource = 'BIQUOTE';
-        state.calendarError = undefined;
-      }
+      const { status, text } = await fetchTextWithTimeout(MARKETWATCH_RSS_FEEDS[0].url, 10_000);
+      const parsed = parseMarketWatchRss(text, 'MarketWatch', Date.now(), 10);
       return {
-        source: 'biquote',
-        label: 'Biquote (Economic Calendar)',
-        ok: true,
+        source: 'marketwatch',
+        label: 'MarketWatch (Live News RSS)',
+        ok: parsed.length > 0,
         configured: true,
         httpStatus: status,
         latencyMs: Date.now() - start,
-        message: `Connected. ${data.length} row(s), ${parsed.length} high-impact EUR/USD.`,
+        message:
+          parsed.length > 0
+            ? `Connected. Received ${parsed.length} recent MarketWatch stories.`
+            : 'Connected, but no recent MarketWatch RSS stories found.',
         checkedAtIso,
       };
     } catch (err) {
       const httpStatus = (err as { httpStatus?: number }).httpStatus ?? null;
       return {
-        source: 'biquote',
-        label: 'Biquote (Economic Calendar)',
+        source: 'marketwatch',
+        label: 'MarketWatch (Live News RSS)',
         ok: false,
         configured: true,
         httpStatus,
@@ -1374,16 +1083,10 @@ export async function testAllConnections(): Promise<ConnectionsTestResponse> {
   };
 
   const results = await Promise.all([
-    checkTwelveData(),
-    checkTwelveDataXauUsd(),
     checkBiquote(),
     checkFinnhub(),
+    checkMarketWatch(),
     checkGemini(),
   ]);
-
-  return {
-    checkedAtIso,
-    results,
-    rateLimit: twelveDataLimiter.getStatus(),
-  };
+  return { checkedAtIso, results };
 }

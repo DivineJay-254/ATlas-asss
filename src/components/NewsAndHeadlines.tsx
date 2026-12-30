@@ -1,20 +1,25 @@
 import { useState } from 'react';
+import { ArrowUpRight } from 'lucide-react';
 import { formatHalifaxDateTime } from '../../shared/time.ts';
 import type {
   EconomicEvent,
   HeadlineExplanationResponse,
   HeadlineItem,
 } from '../../shared/types.ts';
+import { TradingViewNewsTimeline } from './TradingViewNewsTimeline.tsx';
 
 interface Props {
   events: EconomicEvent[];
   headlines: HeadlineItem[];
+  marketWatchHeadlines: HeadlineItem[];
   calendarHealthy: boolean;
   calendarError?: string;
   calendarSource?: 'BIQUOTE' | null;
   calendarNote?: string;
   headlinesHealthy: boolean;
   headlinesError?: string;
+  marketWatchHealthy: boolean;
+  marketWatchError?: string;
   newsBlocked: boolean;
   nearestHighImpactEvent: EconomicEvent | null;
   onExplainHeadlines: (headlines: HeadlineItem[]) => Promise<HeadlineExplanationResponse>;
@@ -28,12 +33,15 @@ interface Props {
 export function NewsAndHeadlines({
   events,
   headlines,
+  marketWatchHeadlines,
   calendarHealthy,
   calendarError,
   calendarSource,
   calendarNote,
   headlinesHealthy,
   headlinesError,
+  marketWatchHealthy,
+  marketWatchError,
   newsBlocked,
   nearestHighImpactEvent,
   onExplainHeadlines,
@@ -47,11 +55,16 @@ export function NewsAndHeadlines({
   const [error, setError] = useState<string | null>(null);
   const [aiResult, setAiResult] = useState<HeadlineExplanationResponse | null>(null);
 
+  // Combine Finnhub + MarketWatch (most recent 12) so Gemini analyzes both sources together
+  const combinedForSummary = [...headlines, ...marketWatchHeadlines]
+    .sort((a, b) => Date.parse(b.time) - Date.parse(a.time))
+    .slice(0, 12);
+
   async function handleExplain() {
     setLoading(true);
     setError(null);
     try {
-      const result = await onExplainHeadlines(headlines);
+      const result = await onExplainHeadlines(combinedForSummary);
       setAiResult(result);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to summarize headlines.');
@@ -94,10 +107,10 @@ export function NewsAndHeadlines({
         <button
           type="button"
           onClick={handleExplain}
-          disabled={loading || headlines.length === 0}
+          disabled={loading || combinedForSummary.length === 0}
           className="min-h-[44px] px-4 rounded-xl bg-sky-500 text-slate-950 text-xs font-semibold hover:bg-sky-400 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
         >
-          {loading ? 'Summarizing…' : 'Summarize news'}
+          {loading ? 'Summarizing…' : 'Summarize MarketWatch + Finnhub'}
         </button>
       </div>
 
@@ -109,21 +122,23 @@ export function NewsAndHeadlines({
 
       {aiResult && (
         <div className="rounded-2xl border border-sky-500/30 bg-sky-500/5 p-5 space-y-1.5">
-          <div className="text-xs font-semibold text-sky-300">Quick News Summary</div>
+          <div className="text-xs font-semibold text-sky-300">
+            Cross-Source News Summary (MarketWatch + Finnhub)
+          </div>
           <p className="text-sm text-slate-200 leading-relaxed">{aiResult.summary}</p>
           <p className="text-[11px] text-slate-400">{aiResult.disclaimer}</p>
         </div>
       )}
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         {/* High-Impact Economic Calendar */}
         <div className="rounded-2xl border border-slate-800 bg-[#111822] p-5 space-y-2">
           <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-800">
             <h3 className="text-sm font-semibold text-slate-100">
               {calendarTitle}
             </h3>
-            <span className="text-[11px] text-slate-400">
-              {calendarSource === 'BIQUOTE' ? 'Biquote' : 'Calendar'}
+            <span className="text-[11px] text-slate-400 whitespace-nowrap">
+              {calendarSource === 'BIQUOTE' ? 'Biquote · 2m' : 'Calendar'}
             </span>
           </div>
 
@@ -135,9 +150,7 @@ export function NewsAndHeadlines({
               </p>
             </div>
           ) : events.length === 0 ? (
-            <p className="text-sm text-slate-400 py-4">
-              {emptyEventsText}
-            </p>
+            <p className="text-sm text-slate-400 py-4">{emptyEventsText}</p>
           ) : (
             <div className="divide-y divide-slate-800/80">
               {events.map((evt) => (
@@ -155,10 +168,10 @@ export function NewsAndHeadlines({
                       High
                     </span>
                   </div>
-                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-mono tabular-nums text-slate-300">
-                    <span>Forecast: {evt.forecast ?? '—'}</span>
-                    <span>Previous: {evt.previous ?? '—'}</span>
-                    <span>Actual: {evt.actual ?? '—'}</span>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono tabular-nums text-slate-300">
+                    <span>F: {evt.forecast ?? '—'}</span>
+                    <span>P: {evt.previous ?? '—'}</span>
+                    <span>A: {evt.actual ?? '—'}</span>
                   </div>
                 </div>
               ))}
@@ -166,13 +179,72 @@ export function NewsAndHeadlines({
           )}
         </div>
 
-        {/* Finnhub Forex Headlines */}
+        {/* MarketWatch Live News RSS */}
+        <div className="rounded-2xl border border-slate-800 bg-[#111822] p-5 space-y-2">
+          <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-800">
+            <a
+              href="https://www.marketwatch.com/"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 text-sm font-semibold text-slate-100 hover:text-sky-300 transition-colors"
+            >
+              <span>MarketWatch Live</span>
+              <ArrowUpRight className="w-3.5 h-3.5" />
+            </a>
+            <span className="text-[11px] text-emerald-400/90 whitespace-nowrap">RSS · 60s</span>
+          </div>
+
+          {!marketWatchHealthy ? (
+            <div className="py-4 space-y-1">
+              <p className="text-xs font-semibold text-amber-300">MARKETWATCH PENDING</p>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                {marketWatchError || 'Waiting for MarketWatch RSS feed.'}
+              </p>
+            </div>
+          ) : marketWatchHeadlines.length === 0 ? (
+            <p className="text-sm text-slate-400 py-4">No recent MarketWatch headlines.</p>
+          ) : (
+            <div className="divide-y divide-slate-800/80 max-h-[420px] overflow-y-auto pr-1">
+              {marketWatchHeadlines.map((hl) => {
+                const exp = aiResult?.explanations.find((e) => e.headlineId === hl.id);
+                return (
+                  <div key={hl.id} className="py-3 space-y-1">
+                    {hl.url ? (
+                      <a
+                        href={hl.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-sm font-medium text-slate-100 hover:text-sky-300 transition-colors leading-snug block"
+                      >
+                        {hl.title}
+                      </a>
+                    ) : (
+                      <div className="text-sm font-medium text-slate-100 leading-snug">
+                        {hl.title}
+                      </div>
+                    )}
+                    <div className="text-xs text-slate-400">
+                      {hl.source} · {formatHalifaxDateTime(hl.time)}
+                    </div>
+                    {exp && (
+                      <p className="text-xs text-sky-300 leading-relaxed pt-0.5">
+                        {exp.plainExplanation}
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Finnhub Forex / Gold Headlines */}
         <div className="rounded-2xl border border-slate-800 bg-[#111822] p-5 space-y-2">
           <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-800">
             <h3 className="text-sm font-semibold text-slate-100">
               {headlinesTitle}
             </h3>
-            <span className="text-[11px] text-slate-400">Finnhub</span>
+            <span className="text-[11px] text-slate-400 whitespace-nowrap">Finnhub · 15s</span>
           </div>
 
           {!headlinesHealthy ? (
@@ -185,7 +257,7 @@ export function NewsAndHeadlines({
           ) : headlines.length === 0 ? (
             <p className="text-sm text-slate-400 py-4">{emptyHeadlinesText}</p>
           ) : (
-            <div className="divide-y divide-slate-800/80">
+            <div className="divide-y divide-slate-800/80 max-h-[420px] overflow-y-auto pr-1">
               {headlines.map((hl) => {
                 const exp = aiResult?.explanations.find((e) => e.headlineId === hl.id);
                 return (
@@ -219,6 +291,8 @@ export function NewsAndHeadlines({
           )}
         </div>
       </div>
+
+      <TradingViewNewsTimeline feedMode="market" market="forex" />
     </section>
   );
 }

@@ -2,12 +2,18 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   filterGoldHeadlines,
+  getNotifications,
+  isMarketMovingHeadline,
   parseBiquoteCalendarEvents,
   parseFinnhubHeadlines,
-  parseTwelveDataCandles,
+  parseMarketWatchRss,
+  pushAppNotification,
   redactSecrets,
-  TwelveDataRateLimiter,
 } from '../server/marketData.ts';
+import {
+  buildEntryTimingWindow,
+  getNextQuarterHourIso,
+} from '../server/signalScanner.ts';
 import {
   aggregate5MCandles,
   areBrokerInputsComplete,
@@ -30,6 +36,18 @@ import {
   evaluateGoldSnapshot,
   findNearbyHighImpactUsdNews,
 } from '../shared/goldEngine.ts';
+import {
+  analyzeClosedCandles,
+  computeEmaSeries,
+  computeRsi,
+} from '../shared/marketAnalyzer.ts';
+import {
+  buildTradingViewUrl,
+  buildTradingViewWidgetSymbol,
+  getTradingViewFeedOptions,
+  MARKET_CATALOG,
+  MARKET_CATEGORIES,
+} from '../shared/marketCatalog.ts';
 import { getNyFxTradingDayKey, isAsianSessionNy } from '../shared/time.ts';
 import type {
   Candle,
@@ -347,46 +365,17 @@ test('findNearbyHighImpactNews blocks only HIGH impact EUR/USD within 30 min', (
   );
 });
 
-test('TwelveDataRateLimiter stays strictly under 8 req/min and 800 req/day', () => {
-  const limiter = new TwelveDataRateLimiter(7, 10);
-  const t0 = Date.parse('2026-12-29T10:00:00Z');
-  for (let i = 0; i < 7; i += 1) {
-    assert.equal(limiter.consume(t0 + i * 1000).ok, true);
-  }
-  assert.equal(limiter.consume(t0 + 8000).ok, false);
-  // After 61 seconds, minute window frees up
-  assert.equal(limiter.consume(t0 + 61_000).ok, true);
-  assert.equal(limiter.consume(t0 + 62_000).ok, true);
-  assert.equal(limiter.consume(t0 + 63_000).ok, true);
-  // 11th request hits daily limit of 10
-  assert.equal(limiter.consume(t0 + 64_000).ok, false);
-});
-
 test('redactSecrets masks query-param keys and literal secret strings', () => {
   const secret = 'super-secret-key-1234';
-  const raw = `GET https://api.twelvedata.com/time_series?symbol=EUR/USD&apikey=${secret} failed with token=abc999 and ${secret}`;
+  const raw = `GET https://finnhub.io/api/v1/news?category=forex&token=${secret} failed with apikey=abc999 and ${secret}`;
   const cleaned = redactSecrets(raw, [secret]);
   assert.equal(cleaned.includes(secret), false);
   assert.equal(cleaned.includes('abc999'), false);
   assert.ok(cleaned.includes('[REDACTED]'));
 });
 
-test('provider parsers handle Twelve Data, Biquote high-impact EUR/USD, and Finnhub safe URLs', () => {
+test('provider parsers handle Biquote high-impact EUR/USD and Finnhub safe URLs', () => {
   const nowMs = Date.parse('2026-12-29T14:12:00Z');
-  const tdCandles = parseTwelveDataCandles(
-    {
-      status: 'ok',
-      values: [
-        { datetime: '2026-12-29 14:10:00', open: '1.0810', high: '1.0815', low: '1.0808', close: '1.0813' },
-        { datetime: '2026-12-29 14:05:00', open: '1.0805', high: '1.0811', low: '1.0804', close: '1.0810' },
-      ],
-    },
-    nowMs,
-  );
-  assert.equal(tdCandles.length, 2);
-  assert.equal(tdCandles[0].closed, true);
-  assert.equal(tdCandles[1].closed, false); // closes at 14:15 > 14:12
-
   const fhItems = parseFinnhubHeadlines([
     { id: 1, datetime: Math.floor(nowMs / 1000), headline: 'Euro holds steady', source: 'Reuters', summary: '<p>Context</p>', url: 'javascript:alert(1)' },
     { id: 2, datetime: Math.floor(nowMs / 1000), headline: 'USD steady ahead of data', source: 'FXStreet', summary: 'Summary', url: 'https://example.com/fx' },
@@ -648,4 +637,196 @@ test('evaluateGoldSnapshot enforces PAPER TEST ONLY, missing broker WAIT, plan e
   assert.equal(limitHit.decision, 'WAIT');
   assert.ok(limitHit.checklist.some((i) => i.id === 'limits' && i.status === 'FAILED'));
 });
+
+test('MARKET_CATALOG covers all 6 TradingView categories and builds valid links', () => {
+  const keys = MARKET_CATEGORIES.map((c) => c.key);
+  for (const required of ['forex', 'commodities', 'crypto', 'indices', 'stocks', 'bonds']) {
+    assert.ok(keys.includes(required as typeof keys[number]), `Missing category ${required}`);
+    assert.ok(
+      MARKET_CATALOG.some((m) => m.category === required),
+      `No markets in category ${required}`,
+    );
+  }
+  assert.ok(MARKET_CATALOG.length >= 35);
+  assert.equal(buildTradingViewUrl('EUR/USD'), 'https://www.tradingview.com/symbols/EURUSD/');
+  assert.equal(buildTradingViewUrl('DOGE/USD'), 'https://www.tradingview.com/symbols/DOGEUSD/');
+});
+
+test('analyzeClosedCandles detects uptrend, ignores unclosed bars, and computes EMA/RSI/ATR', () => {
+  const startMs = Date.parse('2026-12-29T00:00:00Z');
+  const candles: Candle[] = [];
+  for (let i = 0; i < 80; i += 1) {
+    const wave = Math.sin(i * 0.55) * 1.2;
+    const base = 100 + i * 0.35 + wave;
+    candles.push({
+      time: startMs + i * 900_000,
+      closeTime: startMs + (i + 1) * 900_000,
+      open: Number((base - 0.3).toFixed(2)),
+      high: Number((base + 0.9).toFixed(2)),
+      low: Number((base - 0.8).toFixed(2)),
+      close: Number((base + 0.3).toFixed(2)),
+      closed: i < 79,
+    });
+  }
+
+  const ema20 = computeEmaSeries(candles.slice(0, 79).map((x) => x.close), 20);
+  assert.equal(ema20[18], null);
+  assert.ok(ema20[19] !== null);
+
+  const rsi = computeRsi(candles.slice(0, 79).map((x) => x.close), 14);
+  assert.ok(rsi !== null && rsi > 50 && rsi <= 100);
+
+  const result = analyzeClosedCandles({
+    symbol: 'AAPL',
+    name: 'Apple Inc.',
+    category: 'stocks',
+    interval: '15min',
+    digits: 2,
+    tvUrl: 'https://www.tradingview.com/symbols/NASDAQ-AAPL/',
+    candles,
+    nowMs: startMs + 79 * 900_000 + 10_000,
+  });
+
+  assert.ok(result !== null);
+  assert.equal(result.candleCount, 79);
+  assert.equal(result.trend, 'UPTREND');
+  assert.ok(['BUY', 'HOLD'].includes(result.verdict));
+  assert.ok(result.verdictReason.length > 0);
+  assert.ok(result.atr14 !== null && result.atr14 > 0);
+  assert.ok(result.ema20 !== null && result.ema50 !== null && result.ema20 > result.ema50);
+  assert.ok(result.summary.includes('AAPL'));
+
+  // Alternating flat range should produce NO TRADE
+  const flat: Candle[] = Array.from({ length: 60 }, (_, i) => {
+    const mid = 100 + (i % 2 === 0 ? 0.5 : -0.5);
+    return {
+      time: startMs + i * 900_000,
+      closeTime: startMs + (i + 1) * 900_000,
+      open: mid - 0.1,
+      high: mid + 0.6,
+      low: mid - 0.6,
+      close: mid + 0.1,
+      closed: true,
+    };
+  });
+  const flatResult = analyzeClosedCandles({
+    symbol: 'EUR/GBP',
+    name: 'Euro / British Pound',
+    category: 'forex',
+    interval: '15min',
+    digits: 5,
+    tvUrl: 'https://www.tradingview.com/symbols/EURGBP/',
+    candles: flat,
+    nowMs: startMs + 60 * 900_000 + 10_000,
+  });
+  assert.ok(flatResult !== null);
+  assert.equal(flatResult.verdict, 'NO TRADE');
+});
+
+test('buildTradingViewWidgetSymbol maps catalog and custom symbols to universal TradingView embeds', () => {
+  assert.equal(buildTradingViewWidgetSymbol('EUR/USD'), 'FX:EURUSD');
+  assert.equal(buildTradingViewWidgetSymbol('XAU/USD'), 'TVC:GOLD');
+  assert.equal(buildTradingViewWidgetSymbol('XAG/USD'), 'TVC:SILVER');
+  assert.equal(buildTradingViewWidgetSymbol('BTC/USD'), 'COINBASE:BTCUSD');
+  assert.equal(buildTradingViewWidgetSymbol('BNB/USD'), 'CRYPTO:BNBUSD');
+  assert.equal(buildTradingViewWidgetSymbol('AAPL'), 'NASDAQ:AAPL');
+  assert.equal(buildTradingViewWidgetSymbol('DOGE/USD'), 'COINBASE:DOGEUSD');
+  assert.equal(buildTradingViewWidgetSymbol('CHF/JPY'), 'FX:CHFJPY');
+
+  const goldFeeds = getTradingViewFeedOptions('XAU/USD');
+  assert.deepEqual(goldFeeds, ['TVC:GOLD', 'FOREXCOM:XAUUSD', 'OANDA:XAUUSD', 'EXNESS:XAUUSD']);
+  const eurFeeds = getTradingViewFeedOptions('EUR/USD');
+  assert.deepEqual(eurFeeds, ['FX:EURUSD', 'EXNESS:EURUSD', 'FX_IDC:EURUSD', 'OANDA:EURUSD']);
+});
+
+test('pushAppNotification stores alerts and deduplicates identical keys within 1h', () => {
+  const first = pushAppNotification({
+    symbol: 'EUR/USD',
+    type: 'NEWS',
+    title: 'HIGH USD News Alert',
+    message: 'US CPI within 30 minutes',
+    dedupeKey: 'news|unit-test-cpi',
+  });
+  assert.ok(first !== null);
+
+  const duplicate = pushAppNotification({
+    symbol: 'EUR/USD',
+    type: 'NEWS',
+    title: 'HIGH USD News Alert',
+    message: 'Duplicate suppressed',
+    dedupeKey: 'news|unit-test-cpi',
+  });
+  assert.equal(duplicate, null);
+  assert.ok(getNotifications().some((n) => n.symbol === 'EUR/USD' && n.type === 'NEWS'));
+});
+
+test('isMarketMovingHeadline flags high-impact macro and market catalysts', () => {
+  assert.equal(isMarketMovingHeadline({ title: 'Fed signals surprise rate cut', summary: 'Markets react.' }), true);
+  assert.equal(isMarketMovingHeadline({ title: 'Gold surges past record high', summary: 'Bullion rallies.' }), true);
+  assert.equal(isMarketMovingHeadline({ title: 'US CPI inflation comes in hot', summary: 'Yields jump.' }), true);
+  assert.equal(isMarketMovingHeadline({ title: 'Celebrity chef opens bistro in Miami', summary: 'Food review.' }), false);
+});
+
+test('parseMarketWatchRss decodes XML entities, filters stale items, blocks unsafe URLs, and deduplicates', () => {
+  const nowMs = Date.parse('2026-12-30T12:00:00Z');
+  const sampleXml = `
+    <rss version="2.0"><channel>
+      <item>
+        <guid>mw-1</guid>
+        <title>Dow &amp; S&amp;P 500 log first &#x2018;death crosses&#x2019;</title>
+        <description><![CDATA[<p>Equities slide on rate fears.</p>]]></description>
+        <link>https://www.marketwatch.com/story/test-1</link>
+        <pubDate>Wed, 30 Dec 2026 11:00:00 GMT</pubDate>
+      </item>
+      <item>
+        <guid>mw-2</guid>
+        <title>Dow &amp; S&amp;P 500 log first &#x2018;death crosses&#x2019;</title>
+        <link>https://www.marketwatch.com/story/dup</link>
+        <pubDate>Wed, 30 Dec 2026 11:05:00 GMT</pubDate>
+      </item>
+      <item>
+        <guid>mw-3</guid>
+        <title>Old 2025 Headline Should Be Filtered</title>
+        <link>https://www.marketwatch.com/story/old</link>
+        <pubDate>Thu, 03 Jul 2025 12:36:00 GMT</pubDate>
+      </item>
+      <item>
+        <guid>mw-4</guid>
+        <title>Gold rallies ahead of Fed minutes</title>
+        <link>javascript:alert(1)</link>
+        <pubDate>Wed, 30 Dec 2026 10:30:00 GMT</pubDate>
+      </item>
+    </channel></rss>
+  `;
+  const parsed = parseMarketWatchRss(sampleXml, 'MarketWatch', nowMs, 10);
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].title, 'Dow & S&P 500 log first ‘death crosses’');
+  assert.equal(parsed[0].summary, 'Equities slide on rate fears.');
+  assert.equal(parsed[0].url, 'https://www.marketwatch.com/story/test-1');
+  assert.equal(parsed[1].title, 'Gold rallies ahead of Fed minutes');
+  assert.equal(parsed[1].url, undefined);
+});
+
+test('buildEntryTimingWindow produces Halifax entry windows and news blackout pause times', () => {
+  const nowMs = Date.parse('2026-12-30T14:20:00Z');
+  assert.equal(getNextQuarterHourIso(nowMs), '2026-12-30T14:30:00.000Z');
+
+  const buyWin = buildEntryTimingWindow({
+    verdict: 'BUY',
+    nowMs,
+    newsBlocked: false,
+  });
+  assert.match(buyWin.entryWindowLabel, /Window open now/i);
+  assert.equal(buyWin.nextCheckIso, '2026-12-30T14:30:00.000Z');
+
+  const blockedWin = buildEntryTimingWindow({
+    verdict: 'NO TRADE',
+    nowMs,
+    newsBlocked: true,
+    nearestEventTimeIso: '2026-12-30T14:45:00Z',
+  });
+  assert.match(blockedWin.entryWindowLabel, /Pause — wait until/i);
+  assert.equal(blockedWin.entryTimeIso, '2026-12-30T15:15:00.000Z');
+});
+
 

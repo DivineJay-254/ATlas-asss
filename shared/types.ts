@@ -405,7 +405,7 @@ export interface JournalEntry {
   recordedAtIso: string;
   decision: DecisionState;
   entryType: 'SIGNAL' | 'REJECTION';
-  dataSource: 'TWELVE DATA' | 'LIVE MARKET';
+  dataSource: 'TRADINGVIEW' | 'TWELVE DATA' | 'LIVE MARKET';
   ruleVersion: string;
   paperTestOnly?: boolean;
   reason: string;
@@ -433,7 +433,7 @@ export interface HeadlineExplanationResponse {
 }
 
 export interface ConnectionCheckResult {
-  source: 'twelvedata' | 'twelvedata_xauusd' | 'biquote' | 'finnhub' | 'gemini';
+  source: 'biquote' | 'finnhub' | 'marketwatch' | 'livequotes' | 'gemini';
   label: string;
   ok: boolean;
   configured: boolean;
@@ -446,5 +446,91 @@ export interface ConnectionCheckResult {
 export interface ConnectionsTestResponse {
   checkedAtIso: string;
   results: ConnectionCheckResult[];
-  rateLimit: RateLimitStatus;
 }
+
+export interface FeedsSnapshotPayload {
+  nowIso: string;
+  calendarSource: 'BIQUOTE' | null;
+  calendarHealthy: boolean;
+  calendarError?: string;
+  calendarNote?: string;
+  calendarLastUpdatedIso: string | null;
+  headlinesHealthy: boolean;
+  headlinesError?: string;
+  headlinesLastUpdatedIso: string | null;
+  marketWatchHealthy: boolean;
+  marketWatchError?: string;
+  marketWatchLastUpdatedIso: string | null;
+  events: EconomicEvent[];
+  goldEvents: EconomicEvent[];
+  headlines: HeadlineItem[];
+  goldHeadlines: HeadlineItem[];
+  marketWatchHeadlines: HeadlineItem[];
+  eurUsdNewsBlocked: boolean;
+  eurUsdNearestEvent: EconomicEvent | null;
+  goldNewsBlocked: boolean;
+  goldNearestEvent: EconomicEvent | null;
+  usdcadRate?: number | null;
+  usdcadUpdatedIso?: string | null;
+  scheduler: {
+    active: boolean;
+    lastCalendarRunIso: string | null;
+    lastHeadlinesRunIso: string | null;
+    lastMarketWatchRunIso: string | null;
+    nextCheckIso: string | null;
+    intervalNote: string;
+  };
+}
+
+export interface MarketSignalSummary {
+  symbol: string;
+  name: string;
+  category: string;
+  interval: '5min' | '15min' | '1h' | '1day';
+  digits: number;
+  verdict: 'BUY' | 'SELL' | 'HOLD' | 'NO TRADE' | 'PENDING';
+  verdictReason: string;
+  entryWindowLabel?: string;
+  entryTimeIso?: string;
+  nextCheckIso?: string;
+  newsBlocked?: boolean;
+  dataProxyNote?: string;
+  trend?: 'UPTREND' | 'DOWNTREND' | 'RANGE';
+  lastClose?: number;
+  periodChangePct?: number;
+  rsi14?: number | null;
+  atr14?: number | null;
+  ema20?: number | null;
+  ema50?: number | null;
+  support?: number | null;
+  resistance?: number | null;
+  updatedAtIso?: string;
+  tvUrl: string;
+  tvWidgetSymbol: string;
+  autoTracked?: boolean;
+  error?: string;
+}
+
+export interface SignalsBoardPayload {
+  nowIso: string;
+  lastScanIso: string | null;
+  scannedCount: number;
+  totalCount: number;
+  usdcadRate: number | null;
+  usdcadUpdatedIso: string | null;
+  sourceNote: string;
+  signals: MarketSignalSummary[];
+}
+
+export interface AppNotification {
+  id: string;
+  symbol: string;
+  type: 'BUY' | 'SELL' | 'HOLD' | 'NO TRADE' | 'NEWS';
+  title: string;
+  message: string;
+  price?: number;
+  digits?: number;
+  createdAtIso: string;
+  read?: boolean;
+}
+

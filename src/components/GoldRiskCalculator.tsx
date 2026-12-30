@@ -11,6 +11,7 @@ interface Props {
   usage: RiskUsageState;
   onConfigChange: (next: GoldConfig) => void;
   onStopDistanceChange: (usd: number) => void;
+  onUsdcadRateChange: (rate: number | null) => void;
   onSaveSettings: () => void;
   onClearBrokerSettings: () => void;
 }
@@ -38,6 +39,7 @@ export function GoldRiskCalculator({
   usage,
   onConfigChange,
   onStopDistanceChange,
+  onUsdcadRateChange,
   onSaveSettings,
   onClearBrokerSettings,
 }: Props) {
@@ -102,9 +104,9 @@ export function GoldRiskCalculator({
             </div>
             <p className="text-sm text-slate-300 mt-1">
               {!brokerComplete
-                ? 'Enter all 5 gold broker settings below (contract size, min lot, lot step, spread, commission) to unlock sizing and signals.'
+                ? 'Enter all 5 gold broker settings below (contract size, min lot, lot step, spread, commission) to unlock sizing.'
                 : usdcadRate === null
-                  ? 'Waiting for live hourly USD/CAD rate from Twelve Data to convert CAD risk to USD.'
+                  ? 'Enter the current USD/CAD rate from TradingView or your broker below to convert CAD risk to USD.'
                   : !calculation || calculation.skip
                     ? calculation?.skipReason ?? 'Minimum gold lot exceeds allowed risk.'
                     : `Risking $${calculation.cadRisk.toFixed(2)} CAD ($${calculation.usdRisk.toFixed(2)} USD at ${usdcadRate.toFixed(4)}) including $${calculation.costUsdPerOz.toFixed(2)}/oz costs.`}
@@ -130,7 +132,7 @@ export function GoldRiskCalculator({
         </div>
 
         {/* Account & Stop Inputs */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <label className="space-y-1.5">
             <span className="text-xs font-medium text-slate-300 block">
               Account Balance (CAD)
@@ -183,6 +185,24 @@ export function GoldRiskCalculator({
               className="w-full min-h-[48px] rounded-xl border border-slate-700 bg-[#0b1117] px-3.5 font-mono text-base tabular-nums text-white focus:border-sky-500 focus:outline-none"
             />
           </label>
+
+          <label className="space-y-1.5">
+            <span className="text-xs font-medium text-slate-300 block">
+              USD/CAD Rate (TradingView) *
+            </span>
+            <input
+              type="number"
+              min={0.5}
+              max={3}
+              step={0.0001}
+              placeholder="e.g. 1.3950"
+              value={usdcadRate ?? ''}
+              onChange={(e) => onUsdcadRateChange(parseNullableInput(e.target.value, false))}
+              className={`w-full min-h-[48px] rounded-xl border bg-[#0b1117] px-3.5 font-mono text-base tabular-nums text-white placeholder:text-slate-600 focus:border-sky-500 focus:outline-none ${
+                usdcadRate === null ? 'border-amber-500/50' : 'border-slate-700'
+              }`}
+            />
+          </label>
         </div>
 
         {/* Required Gold Broker Specs */}
@@ -193,13 +213,33 @@ export function GoldRiskCalculator({
                 XAU/USD Broker Specs (required — no broker feed)
               </h3>
               <p className="text-xs text-slate-400 mt-0.5">
-                Calculated in USD and converted from CAD risk. Signals stay WAIT until all 5 fields are entered.
+                Calculated in USD and converted from CAD risk. Enter all 5 broker fields below.
               </p>
             </div>
-            <span className="text-xs font-mono text-slate-400 tabular-nums">
-              USD/CAD: {usdcadRate !== null ? usdcadRate.toFixed(4) : 'Unavailable'}
-            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  onConfigChange({
+                    ...config,
+                    contractSize: 100,
+                    volumeMin: 0.01,
+                    volumeStep: 0.01,
+                  })
+                }
+                className="min-h-[32px] px-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 text-[11px] font-semibold text-amber-300 hover:bg-amber-500/20 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                Fill Exness Gold Specs (100 oz)
+              </button>
+              <span className="text-xs font-mono text-slate-400 tabular-nums">
+                USD/CAD: {usdcadRate !== null ? usdcadRate.toFixed(4) : 'Not set'}
+              </span>
+            </div>
           </div>
+
+          <p className="text-[11px] text-slate-400 leading-relaxed">
+            Exness XAU/USD guide: contract size is <span className="text-slate-200">100 oz</span>, min lot <span className="text-slate-200">0.01</span>, step <span className="text-slate-200">0.01</span>. Enter your exact live spread (USD/oz) and round-turn commission (Standard/Pro: $0; Raw/Zero: check your Exness contract specs).
+          </p>
 
           <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
             <label className="space-y-1">
@@ -313,7 +353,7 @@ export function GoldRiskCalculator({
               </h3>
               <p className="text-xs text-slate-400 mt-0.5">
                 Editable multipliers replacing pips for XAU/USD.
-                {atr5M !== null ? ` Current 5M ATR(${config.atrPeriod}): $${atr5M.toFixed(2)}.` : ' Current ATR unavailable.'}
+                {atr5M !== null ? ` Current 5M ATR(${config.atrPeriod}): $${atr5M.toFixed(2)}.` : ' Read current ATR directly on your TradingView chart.'}
               </p>
             </div>
 

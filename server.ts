@@ -4,26 +4,29 @@ import { GoogleGenAI } from '@google/genai';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import {
-  getCurrentGoldSnapshot,
-  getCurrentMarketSnapshot,
-  getSchedulerStatus,
+  getCurrentFeedsSnapshot,
+  getNotifications,
   redactSecrets,
-  runScheduledCycle,
-  startMarketScheduler,
+  refreshLiveFeeds,
+  startFeedScheduler,
+  subscribeNotifications,
   subscribeSnapshotUpdates,
   testAllConnections,
-  twelveDataLimiter,
 } from './server/marketData.ts';
 import {
-  ATLAS_RULE_VERSION,
-  DEFAULT_RISK_CONFIG,
-  DEFAULT_RISK_USAGE,
-  evaluateMarketSnapshot,
-} from './shared/engine.ts';
+  checkLiveQuotesConnection,
+  getLiveUsdcadRate,
+  getSignalsBoardSnapshot,
+  refreshPrioritySignals,
+  startSignalScanner,
+  subscribeSignalsUpdates,
+} from './server/signalScanner.ts';
 import {
-  DEFAULT_GOLD_CONFIG,
-  evaluateGoldSnapshot,
-} from './shared/goldEngine.ts';
+  buildTradingViewWidgetSymbol,
+  MARKET_CATALOG,
+  MARKET_CATEGORIES,
+  TRADINGVIEW_MARKETS_URL,
+} from './shared/marketCatalog.ts';
 import type {
   HeadlineExplanationResponse,
   HeadlineItem,
@@ -39,19 +42,6 @@ const geminiAi = process.env.GEMINI_API_KEY
     })
   : null;
 
-function parseNullableNumber(
-  raw: unknown,
-  min: number,
-  max: number,
-): number | null {
-  if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const n = Number(trimmed);
-  if (!Number.isFinite(n) || n < min || n > max) return null;
-  return n;
-}
-
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
@@ -65,132 +55,59 @@ async function startServer() {
   });
 
   app.get('/api/health', (_req, res) => {
+    const snap = getCurrentFeedsSnapshot();
     res.json({
       ok: true,
       service: 'atlas-signal-server',
       mode: 'signal-only',
-      dataSource: 'TWELVE DATA',
-      ruleVersion: ATLAS_RULE_VERSION,
-      scheduler: getSchedulerStatus(),
-      rateLimit: twelveDataLimiter.getStatus(),
+      dataSource: 'TRADINGVIEW_WIDGETS',
+      feeds: 'BIQUOTE + FINNHUB',
+      calendarHealthy: snap.calendarHealthy,
+      headlinesHealthy: snap.headlinesHealthy,
+      scheduler: snap.scheduler,
     });
   });
 
-  // Live-only snapshot built strictly from closed 5M Twelve Data candles + Biquote calendar + Finnhub news.
-  // Broker parameters default to null until explicitly supplied by the user.
-  app.get('/api/market/snapshot', async (req, res) => {
-    const spreadPips = parseNullableNumber(req.query.spreadPips, 0, 20);
-    const commissionPips = parseNullableNumber(req.query.commissionPips, 0, 20);
-    const volumeMin = parseNullableNumber(req.query.volumeMin, 0.001, 100);
-    const volumeStep = parseNullableNumber(req.query.volumeStep, 0.001, 10);
-    const forceRefresh = req.query.refresh === '1';
-
+  // Live Biquote economic calendar + Finnhub forex/gold news snapshot (charts & signals come from TradingView widgets)
+  app.get('/api/feeds/snapshot', async (req, res) => {
     try {
-      if (forceRefresh) {
-        // Explicit manual refresh still obeys strict rate limiter inside marketData.ts
-        await runScheduledCycle({
-          includeBackfill: false,
-          includeUsdcad: true,
-          includeCalendar: true,
-          includeHeadlines: true,
-        });
+      if (req.query.refresh === '1') {
+        await refreshLiveFeeds();
       }
-
-      const snapshot = getCurrentMarketSnapshot({
-        spreadPips,
-        commissionPips,
-        volumeMin,
-        volumeStep,
+      const snap = getCurrentFeedsSnapshot();
+      const cad = getLiveUsdcadRate();
+      res.json({
+        ...snap,
+        usdcadRate: cad.rate,
+        usdcadUpdatedIso: cad.updatedIso,
       });
-
-      const evaluation = evaluateMarketSnapshot(
-        snapshot,
-        {
-          ...DEFAULT_RISK_CONFIG,
-          assumedSpreadPips: spreadPips,
-          commissionPips,
-          volumeMin,
-          volumeStep,
-        },
-        DEFAULT_RISK_USAGE,
-      );
-
-      res.json({ snapshot, evaluation });
     } catch (err) {
       const message = redactSecrets(
-        err instanceof Error ? err.message : 'Unable to load market data.',
-        [
-          process.env.TWELVEDATA_KEY,
-          process.env.FINNHUB_KEY,
-          process.env.GEMINI_API_KEY,
-        ],
+        err instanceof Error ? err.message : 'Unable to load news and calendar feeds.',
+        [process.env.FINNHUB_KEY, process.env.GEMINI_API_KEY],
       );
       res.status(500).json({ error: message });
     }
   });
 
-  // Separate XAU/USD (gold) signal snapshot built strictly from closed 5M Twelve Data candles.
-  // Accepts editable ATR multipliers and nullable broker specs (WAIT until all 5 are supplied).
-  app.get('/api/market/gold/snapshot', async (req, res) => {
-    const forceRefresh = req.query.refresh === '1';
-    const contractSize = parseNullableNumber(req.query.contractSize, 0.01, 10000);
-    const volumeMin = parseNullableNumber(req.query.volumeMin, 0.001, 100);
-    const volumeStep = parseNullableNumber(req.query.volumeStep, 0.001, 10);
-    const spreadUsd = parseNullableNumber(req.query.spreadUsd, 0, 100);
-    const commissionUsdPerLot = parseNullableNumber(req.query.commissionUsdPerLot, 0, 500);
-    const sweepAtrMult = parseNullableNumber(req.query.sweepAtrMult, 0.01, 5) ?? DEFAULT_GOLD_CONFIG.sweepAtrMult;
-    const fvgAtrMult = parseNullableNumber(req.query.fvgAtrMult, 0.01, 5) ?? DEFAULT_GOLD_CONFIG.fvgAtrMult;
-    const stopAtrMult = parseNullableNumber(req.query.stopAtrMult, 0.01, 5) ?? DEFAULT_GOLD_CONFIG.stopAtrMult;
-    const entryToleranceAtrMult =
-      parseNullableNumber(req.query.entryToleranceAtrMult, 0.01, 5) ?? DEFAULT_GOLD_CONFIG.entryToleranceAtrMult;
-    const paperTestOnly = req.query.paperTestOnly !== '0';
+  // Live deterministic 15M closed-candle BUY/SELL/HOLD/NO TRADE signals across all 41 markets
+  app.get('/api/signals/all', (_req, res) => {
+    res.json(getSignalsBoardSnapshot());
+  });
 
+  app.post('/api/signals/refresh', async (_req, res) => {
     try {
-      if (forceRefresh) {
-        await runScheduledCycle({
-          includeBackfill: false,
-          includeUsdcad: true,
-          includeCalendar: true,
-          includeHeadlines: true,
-        });
-      }
-
-      const snapshot = getCurrentGoldSnapshot();
-      const evaluation = evaluateGoldSnapshot(
-        snapshot,
-        {
-          ...DEFAULT_GOLD_CONFIG,
-          contractSize,
-          volumeMin,
-          volumeStep,
-          spreadUsd,
-          commissionUsdPerLot,
-          sweepAtrMult,
-          fvgAtrMult,
-          stopAtrMult,
-          entryToleranceAtrMult,
-          paperTestOnly,
-        },
-        DEFAULT_RISK_USAGE,
-      );
-
-      res.json({ snapshot, evaluation });
+      await refreshPrioritySignals();
+      res.json(getSignalsBoardSnapshot());
     } catch (err) {
-      const message = redactSecrets(
-        err instanceof Error ? err.message : 'Unable to load XAU/USD market data.',
-        [
-          process.env.TWELVEDATA_KEY,
-          process.env.FINNHUB_KEY,
-          process.env.GEMINI_API_KEY,
-        ],
-      );
-      res.status(500).json({ error: message });
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to refresh priority signals.',
+      });
     }
   });
 
-  // Push-only SSE stream notifying open clients when the server scheduler completes a cycle
-  // (never polls upstream providers per client, keeping Twelve Data strictly within limits).
-  app.get('/api/market/stream', (req, res) => {
+  // Push-only SSE stream notifying open clients of feed refreshes and high-impact news alerts
+  const handleSseStream: express.RequestHandler = (req, res) => {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
@@ -201,15 +118,14 @@ async function startServer() {
     const sendUpdate = () => {
       if (closed) return;
       try {
-        const snap = getCurrentMarketSnapshot();
+        const snap = getCurrentFeedsSnapshot();
         res.write(
           `event: schedule_update\ndata: ${JSON.stringify({
-            lastRunIso: snap.scheduler.lastRunIso,
-            nextRunIso: snap.scheduler.nextRunIso,
-            lastUpdatedIso: snap.lastUpdatedIso,
-            feedHealthy: snap.feedHealthy,
+            nowIso: snap.nowIso,
             calendarHealthy: snap.calendarHealthy,
-            rateLimit: snap.rateLimit,
+            headlinesHealthy: snap.headlinesHealthy,
+            eurUsdNewsBlocked: snap.eurUsdNewsBlocked,
+            goldNewsBlocked: snap.goldNewsBlocked,
           })}\n\n`,
         );
       } catch {
@@ -219,33 +135,84 @@ async function startServer() {
 
     sendUpdate();
     const unsubscribe = subscribeSnapshotUpdates(() => sendUpdate());
+    const unsubscribeAlerts = subscribeNotifications((alert) => {
+      if (closed) return;
+      try {
+        res.write(`event: notification\ndata: ${JSON.stringify(alert)}\n\n`);
+      } catch {
+        // Ignore transient write errors
+      }
+    });
+    const unsubscribeSignals = subscribeSignalsUpdates(() => {
+      if (closed) return;
+      try {
+        res.write(`event: signals_update\ndata: ${JSON.stringify({ nowIso: new Date().toISOString() })}\n\n`);
+      } catch {
+        // Ignore transient write errors
+      }
+    });
     const keepAliveTimer = setInterval(() => {
       if (!closed) {
-        res.write(': keep-alive\n\n');
+        try {
+          res.write(': keep-alive\n\n');
+        } catch {
+          // Ignore transient write errors on disconnect
+        }
       }
     }, 20_000);
 
     req.on('close', () => {
       closed = true;
       unsubscribe();
+      unsubscribeAlerts();
+      unsubscribeSignals();
       clearInterval(keepAliveTimer);
       res.end();
     });
+  };
+
+  app.get('/api/feeds/stream', handleSseStream);
+  app.get('/api/market/stream', handleSseStream);
+
+  // Recent server alerts (Biquote high-impact news reminders)
+  app.get('/api/notifications', (_req, res) => {
+    res.json({ notifications: getNotifications() });
   });
 
-  // Real diagnostic endpoint testing Twelve Data, Biquote, Finnhub, and Gemini connectivity
+  // Full TradingView-organized market catalog (41 markets, no API credits required)
+  app.get('/api/markets/catalog', (_req, res) => {
+    res.json({
+      sourceUrl: TRADINGVIEW_MARKETS_URL,
+      categories: MARKET_CATEGORIES,
+      markets: MARKET_CATALOG.map((m) => ({
+        ...m,
+        tvWidgetSymbol: buildTradingViewWidgetSymbol(m.symbol),
+      })),
+    });
+  });
+
+  // Real diagnostic endpoint testing Biquote, Finnhub, MarketWatch, Live 15M Candles, and Gemini connectivity
   app.post('/api/connections/test', async (_req, res) => {
     try {
-      const report = await testAllConnections();
+      const [report, liveQuotes] = await Promise.all([
+        testAllConnections(),
+        checkLiveQuotesConnection(),
+      ]);
+      report.results.push({
+        source: 'livequotes',
+        label: 'Live 15M Candles (Signal Scanner)',
+        ok: liveQuotes.ok,
+        configured: true,
+        httpStatus: liveQuotes.httpStatus,
+        latencyMs: liveQuotes.latencyMs,
+        message: liveQuotes.message,
+        checkedAtIso: report.checkedAtIso,
+      });
       res.json(report);
     } catch (err) {
       const message = redactSecrets(
         err instanceof Error ? err.message : 'Connection test failed.',
-        [
-          process.env.TWELVEDATA_KEY,
-          process.env.FINNHUB_KEY,
-          process.env.GEMINI_API_KEY,
-        ],
+        [process.env.FINNHUB_KEY, process.env.GEMINI_API_KEY],
       );
       res.status(500).json({ error: message });
     }
@@ -291,7 +258,7 @@ async function startServer() {
     }
 
     const systemInstruction = [
-      'You are a concise macroeconomic news explainer for a EUR/USD trader.',
+      'You are a concise macroeconomic news explainer for a EUR/USD and gold trader.',
       'STRICT RULES:',
       '1. Only summarize and explain the exact headlines provided in the input.',
       '2. NEVER invent news events, prices, forecasts, interest rates, or dates not present in the input.',
@@ -326,7 +293,7 @@ async function startServer() {
                     headlineId: { type: 'string' },
                     plainExplanation: {
                       type: 'string',
-                      description: '1 concise sentence explaining what the headline means for EUR/USD context without recommending trades.',
+                      description: '1 concise sentence explaining what the headline means without recommending trades.',
                     },
                     relevance: {
                       type: 'string',
@@ -361,7 +328,7 @@ async function startServer() {
         summary: parsed.summary,
         explanations: parsed.explanations,
         disclaimer:
-          'Summary generated strictly from the displayed Finnhub headlines. Gemini never creates, changes, or approves trading signals.',
+          'Summary generated strictly from the displayed MarketWatch and Finnhub headlines. Gemini never creates, changes, or approves trading signals.',
         model: 'gemini-helium',
         generatedAt: new Date().toISOString(),
       };
@@ -381,8 +348,8 @@ async function startServer() {
     res.status(404).json({ error: 'API route not found.' });
   });
 
-  // Start background scheduled market analysis (runs even when phone is closed on an always-on host)
-  startMarketScheduler();
+  startFeedScheduler();
+  startSignalScanner();
 
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
@@ -400,7 +367,7 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`ATLAS signal server listening on http://0.0.0.0:${PORT}`);
+    console.log(`ATLAS TradingView server listening on http://0.0.0.0:${PORT}`);
   });
 }
 

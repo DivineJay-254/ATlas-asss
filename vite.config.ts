@@ -18,7 +18,7 @@ export default defineConfig(() => {
           id: '/',
           name: 'ATLAS Signal Dashboard',
           short_name: 'ATLAS',
-          description: 'Signal-only EUR/USD and XAU/USD market dashboard with live data, ATR/pip rules, CAD risk calculator, and journal.',
+          description: 'Multi-market TradingView dashboard with live technical signal gauges, breaking market news alerts, and CAD risk sizing.',
           theme_color: '#0b1117',
           background_color: '#0b1117',
           display: 'standalone',
