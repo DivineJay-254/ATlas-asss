@@ -525,12 +525,166 @@ export interface SignalsBoardPayload {
 export interface AppNotification {
   id: string;
   symbol: string;
-  type: 'BUY' | 'SELL' | 'HOLD' | 'NO TRADE' | 'NEWS';
+  type:
+    | 'BUY'
+    | 'SELL'
+    | 'HOLD'
+    | 'WAIT'
+    | 'NO TRADE'
+    | 'NO TRADE TODAY'
+    | 'NEWS'
+    | 'WIN'
+    | 'LOSS'
+    | 'DRAW';
   title: string;
   message: string;
   price?: number;
   digits?: number;
   createdAtIso: string;
   read?: boolean;
+}
+
+// --- ATLAS PRO Types ---
+
+export type ProDecision = 'BUY' | 'SELL' | 'WAIT' | 'NO TRADE TODAY';
+export type ProStage = 'PENDING' | 'LOCKED' | 'VERIFIED';
+export type ProResult = 'WIN' | 'LOSS' | 'DRAW';
+export type ProTimeframeKey = 'M5' | 'M15' | 'M30' | 'H1';
+export type ProTimeframeBias = 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'UNAVAILABLE';
+export type ProGateStatus = 'PASS' | 'FAIL' | 'WAIT';
+
+export interface ProIndicators {
+  lastClose: number;
+  ema20: number | null;
+  ema50: number | null;
+  ema200: number | null;
+  rsi14: number | null;
+  macdLine: number | null;
+  macdSignal: number | null;
+  macdHistogram: number | null;
+  atr14: number | null;
+  atrPct: number | null;
+  adx14: number | null;
+  plusDi: number | null;
+  minusDi: number | null;
+  support: number | null;
+  resistance: number | null;
+  supportDistancePct: number | null;
+  resistanceDistancePct: number | null;
+  structureLabel: 'BREAKOUT_UP' | 'BREAKOUT_DOWN' | 'HIGHER_HL' | 'LOWER_LH' | 'RANGE';
+}
+
+export interface ProTimeframeRead {
+  timeframe: ProTimeframeKey;
+  available: boolean;
+  candleCount: number;
+  bias: ProTimeframeBias;
+  lastClose: number | null;
+  lastCandleCloseIso: string | null;
+  stale: boolean;
+  ema20: number | null;
+  ema50: number | null;
+  ema200: number | null;
+  rsi14: number | null;
+  macdHistogram: number | null;
+  adx14: number | null;
+  reason: string;
+}
+
+export interface ProGateItem {
+  id: string;
+  label: string;
+  status: ProGateStatus;
+  detail: string;
+  required: boolean;
+}
+
+export interface ProRiskFraming {
+  positionSizeCapNote: string;
+  invalidationLevel: number | null;
+  invalidationRule: string;
+  expiryHorizonLabel: string;
+  martingaleWarning: string;
+}
+
+export interface ProSignalRecord {
+  id: string;
+  symbol: string;
+  displayName: string;
+  category: string;
+  digits: number;
+  isFx: boolean;
+  isOtc: boolean;
+  marketSourceLabel: 'LIVE MARKET' | 'BROKER OTC (HIGH RISK)';
+  dataProxyNote?: string;
+  timeframe: 'M15';
+  stage: ProStage;
+  decision: ProDecision;
+  scorePassed: number;
+  scoreTotal: number;
+  strengthLabel: 'STRONG' | 'MODERATE' | 'WEAK' | 'BLOCKED';
+  summaryReason: string;
+  indicators: ProIndicators | null;
+  mtf: ProTimeframeRead[];
+  mtfAlignmentLabel: string;
+  gates: ProGateItem[];
+  riskFraming: ProRiskFraming;
+  warnings: string[];
+  // Exact 3-stage timestamps (UTC ISO strings)
+  createdAtIso: string;
+  earlyAlertTargetIso: string; // 3-4 min early before candle open
+  scheduledEntryIso: string; // next M15 candle open (:00/:15/:30/:45)
+  outcomeCheckIso: string; // candle close + 3s (never :00 exact)
+  // Stage 2: Lock Entry
+  entryPrice: number | null;
+  entryLockedAtIso: string | null;
+  // Stage 3: Outcome Verification
+  exitPrice: number | null;
+  verifiedAtIso: string | null;
+  result: ProResult | null;
+  movePrice: number | null;
+  movePips: number | null;
+  movePct: number | null;
+  postMortemNote: string | null;
+  auditSource: 'AUTO_PREALERT' | 'MANUAL_CHECK';
+}
+
+export interface ProAuditStats {
+  totalRecords: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  pendingCount: number;
+  lockedCount: number;
+  waitCount: number;
+  noTradeCount: number;
+  resolvedCount: number;
+  winRatePct: number | null;
+  netR: number;
+  maxDrawdownR: number;
+  currentDrawdownR: number;
+  modelNote: string;
+}
+
+export interface ProCycleTiming {
+  nowIso: string;
+  nextEarlyAlertIso: string;
+  nextEarlyWindowEndIso: string;
+  nextEntryIso: string;
+  nextCheckIso: string;
+  secondsToEarlyAlert: number;
+  secondsToEntry: number;
+  inEarlyWindow: boolean;
+}
+
+export interface ProBoardPayload {
+  nowIso: string;
+  cycle: ProCycleTiming;
+  coreMarkets: string[];
+  latestBySymbol: ProSignalRecord[];
+  auditRecords: ProSignalRecord[];
+  stats: ProAuditStats;
+  lastCycleKey: string | null;
+  riskPolicyNote: string;
 }
 

@@ -22,6 +22,12 @@ import {
   subscribeSignalsUpdates,
 } from './server/signalScanner.ts';
 import {
+  evaluateSymbolOnDemand,
+  getProBoardSnapshot,
+  startProLifecycle,
+  subscribeProUpdates,
+} from './server/proLifecycle.ts';
+import {
   buildTradingViewWidgetSymbol,
   MARKET_CATALOG,
   MARKET_CATEGORIES,
@@ -106,6 +112,32 @@ async function startServer() {
     }
   });
 
+  // ATLAS PRO: Multi-timeframe M5/M15/M30/H1, 8-gate checklist, 3-stage lifecycle & immutable audit ledger
+  app.get('/api/pro/state', (_req, res) => {
+    res.json(getProBoardSnapshot());
+  });
+
+  app.post('/api/pro/evaluate', async (req, res) => {
+    const rawSymbol = (req.body as { symbol?: unknown })?.symbol;
+    if (typeof rawSymbol !== 'string' || rawSymbol.trim().length < 2 || rawSymbol.trim().length > 24) {
+      res.status(400).json({ error: 'Provide a valid market symbol (e.g. EUR/USD, BTC/USD, SPY, or EURUSD_otc).' });
+      return;
+    }
+    const sanitized = rawSymbol.trim().replace(/[^A-Za-z0-9/._\- ]/g, '');
+    if (!sanitized) {
+      res.status(400).json({ error: 'Invalid characters in market symbol.' });
+      return;
+    }
+    try {
+      const record = await evaluateSymbolOnDemand(sanitized);
+      res.json({ record, state: getProBoardSnapshot() });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to evaluate symbol.',
+      });
+    }
+  });
+
   // Push-only SSE stream notifying open clients of feed refreshes and high-impact news alerts
   const handleSseStream: express.RequestHandler = (req, res) => {
     res.setHeader('Content-Type', 'text/event-stream');
@@ -151,6 +183,14 @@ async function startServer() {
         // Ignore transient write errors
       }
     });
+    const unsubscribePro = subscribeProUpdates(() => {
+      if (closed) return;
+      try {
+        res.write(`event: pro_update\ndata: ${JSON.stringify({ nowIso: new Date().toISOString() })}\n\n`);
+      } catch {
+        // Ignore transient write errors
+      }
+    });
     const keepAliveTimer = setInterval(() => {
       if (!closed) {
         try {
@@ -166,6 +206,7 @@ async function startServer() {
       unsubscribe();
       unsubscribeAlerts();
       unsubscribeSignals();
+      unsubscribePro();
       clearInterval(keepAliveTimer);
       res.end();
     });
@@ -344,12 +385,15 @@ async function startServer() {
     }
   });
 
-  app.use('/api', (_req, res) => {
-    res.status(404).json({ error: 'API route not found.' });
+  app.use('/api', (req, res) => {
+    res.status(404).json({
+      error: `API route not found (${req.path}). Hard-refresh the page to load the latest version of ATLAS.`,
+    });
   });
 
   startFeedScheduler();
   startSignalScanner();
+  startProLifecycle();
 
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {

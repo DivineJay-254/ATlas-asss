@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Bell, BellRing, CheckCheck, Trash2, X } from 'lucide-react';
+import { Bell, BellRing, CheckCheck, Trash2, Volume2, VolumeX, X } from 'lucide-react';
 import { formatHalifaxDateTime } from '../../shared/time.ts';
 import type { AppNotification } from '../../shared/types.ts';
 
@@ -7,6 +7,9 @@ interface Props {
   notifications: AppNotification[];
   unreadCount: number;
   browserPermission: NotificationPermission | 'unsupported';
+  soundEnabled: boolean;
+  onToggleSound: () => void;
+  onTestSound: () => void;
   onRequestBrowserPermission: () => Promise<void>;
   onMarkAllRead: () => void;
   onClearAll: () => void;
@@ -17,14 +20,22 @@ const BADGE_STYLE: Record<AppNotification['type'], string> = {
   BUY: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300',
   SELL: 'border-rose-500/40 bg-rose-500/15 text-rose-300',
   HOLD: 'border-amber-500/40 bg-amber-500/15 text-amber-300',
+  WAIT: 'border-amber-500/40 bg-amber-500/15 text-amber-300',
   'NO TRADE': 'border-slate-600/60 bg-slate-800 text-slate-300',
+  'NO TRADE TODAY': 'border-slate-600/60 bg-slate-800 text-slate-300',
   NEWS: 'border-sky-500/40 bg-sky-500/15 text-sky-300',
+  WIN: 'border-emerald-500/50 bg-emerald-500/20 text-emerald-200',
+  LOSS: 'border-rose-500/50 bg-rose-500/20 text-rose-200',
+  DRAW: 'border-amber-500/40 bg-amber-500/15 text-amber-200',
 };
 
 export function NotificationCenter({
   notifications,
   unreadCount,
   browserPermission,
+  soundEnabled,
+  onToggleSound,
+  onTestSound,
   onRequestBrowserPermission,
   onMarkAllRead,
   onClearAll,
@@ -69,7 +80,11 @@ export function NotificationCenter({
         aria-label={unreadCount > 0 ? `Alerts (${unreadCount} unread)` : 'Alerts'}
         className="relative inline-flex items-center justify-center min-h-[40px] min-w-[40px] px-2.5 rounded-lg border border-slate-800 bg-[#111822] text-slate-200 hover:border-sky-500/60 transition-colors cursor-pointer"
       >
-        <Bell className="w-4 h-4" />
+        {soundEnabled ? (
+          <Bell className="w-4 h-4" />
+        ) : (
+          <VolumeX className="w-4 h-4 text-slate-500" />
+        )}
         {unreadCount > 0 && (
           <span className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-500 text-[10px] font-bold text-white flex items-center justify-center tabular-nums leading-none">
             {unreadCount > 9 ? '9+' : unreadCount}
@@ -123,6 +138,40 @@ export function NotificationCenter({
                 className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
               >
                 <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+
+          {/* Doorbell Chime Controls */}
+          <div className="px-4 py-2.5 border-b border-slate-800/80 bg-[#0b1117] flex items-center justify-between gap-2 shrink-0">
+            <div className="flex items-center gap-2 min-w-0">
+              {soundEnabled ? (
+                <Volume2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              ) : (
+                <VolumeX className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+              )}
+              <span className="text-[11px] text-slate-300 truncate">
+                {soundEnabled ? 'Doorbell sound: ON (trades & news)' : 'Doorbell sound: Muted'}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={onTestSound}
+                className="px-2 py-1 rounded-md border border-slate-700 bg-[#111822] text-[11px] font-medium text-sky-300 hover:border-sky-500/60 cursor-pointer whitespace-nowrap"
+              >
+                Test Bell
+              </button>
+              <button
+                type="button"
+                onClick={onToggleSound}
+                className={`px-2 py-1 rounded-md border text-[11px] font-semibold cursor-pointer whitespace-nowrap ${
+                  soundEnabled
+                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                    : 'border-slate-700 bg-slate-800 text-slate-300 hover:text-white'
+                }`}
+              >
+                {soundEnabled ? 'Mute' : 'Unmute'}
               </button>
             </div>
           </div>

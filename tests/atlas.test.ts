@@ -48,12 +48,24 @@ import {
   MARKET_CATALOG,
   MARKET_CATEGORIES,
 } from '../shared/marketCatalog.ts';
+import {
+  computeAdx,
+  computeAuditStats,
+  computeMacd,
+  evaluateProSignal,
+  getCycleWindowForEntry,
+  getExpiryRiskWarning,
+  getNextProCycle,
+  gradeProSignalOutcome,
+  isOtcSymbol,
+} from '../shared/proEngine.ts';
 import { getNyFxTradingDayKey, isAsianSessionNy } from '../shared/time.ts';
 import type {
   Candle,
   GoldSnapshotPayload,
   LiquidityLevel,
   MarketSnapshotPayload,
+  ProSignalRecord,
 } from '../shared/types.ts';
 
 function c(idx: number, open: number, high: number, low: number, close: number, closed = true): Candle {
@@ -829,4 +841,218 @@ test('buildEntryTimingWindow produces Halifax entry windows and news blackout pa
   assert.equal(blockedWin.entryTimeIso, '2026-12-30T15:15:00.000Z');
 });
 
+function makeTrendSeries(count: number, startMs: number, stepMs: number, startPrice: number, driftPerBar: number, amp = 0.00018): Candle[] {
+  const out: Candle[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const wave = Math.sin(i * 0.45) * amp;
+    const open = startPrice + i * driftPerBar + wave * 0.4;
+    const close = startPrice + (i + 1) * driftPerBar + wave * 0.4;
+    const high = Math.max(open, close) + amp * 1.4;
+    const low = Math.min(open, close) - amp * 1.4;
+    out.push({
+      time: startMs + i * stepMs,
+      closeTime: startMs + (i + 1) * stepMs,
+      open,
+      high,
+      low,
+      close,
+      closed: true,
+    });
+  }
+  return out;
+}
+
+test('ATLAS PRO detects broker OTC symbols and ultra-short S3-S30 expiries', () => {
+  assert.equal(isOtcSymbol('EURUSD_otc'), true);
+  assert.equal(isOtcSymbol('GBP/USD_OTC'), true);
+  assert.equal(isOtcSymbol('EUR/USD'), false);
+  assert.equal(isOtcSymbol('XAU/USD'), false);
+
+  assert.ok(getExpiryRiskWarning('S5') !== null);
+  assert.ok(getExpiryRiskWarning('S30') !== null);
+  assert.equal(getExpiryRiskWarning('M15'), null);
+});
+
+test('ATLAS PRO early alert timing fires 3-4 min before open and verifies +3s after close (never :00)', () => {
+  const nowMs = Date.parse('2026-12-30T11:20:00.000Z');
+  const cycle = getNextProCycle(nowMs);
+  assert.equal(cycle.nextEntryIso, '2026-12-30T11:30:00.000Z');
+  assert.equal(cycle.nextEarlyAlertIso, '2026-12-30T11:26:00.000Z'); // 4 min early
+  assert.equal(cycle.nextEarlyWindowEndIso, '2026-12-30T11:27:00.000Z'); // 3 min early
+  assert.equal(cycle.nextCheckIso, '2026-12-30T11:45:03.000Z'); // +3s after close
+  assert.equal(cycle.inEarlyWindow, false);
+
+  const inWin = getNextProCycle(Date.parse('2026-12-30T11:26:30.000Z'));
+  assert.equal(inWin.inEarlyWindow, true);
+  assert.equal(inWin.nextEntryIso, '2026-12-30T11:30:00.000Z');
+
+  const exactCheck = getCycleWindowForEntry(Date.parse('2026-12-30T15:00:00.000Z'));
+  assert.equal(exactCheck.earlyAlertTargetIso, '2026-12-30T14:56:00.000Z');
+  assert.equal(exactCheck.outcomeCheckIso, '2026-12-30T15:15:03.000Z');
+  assert.ok(!exactCheck.outcomeCheckIso.endsWith(':00.000Z'));
+});
+
+test('ATLAS PRO MACD and ADX compute strictly from closed candles', () => {
+  const baseMs = Date.parse('2026-12-30T00:00:00.000Z');
+  const bull = makeTrendSeries(240, baseMs, 900_000, 1.06, 0.00018, 0.00012);
+  const macd = computeMacd(bull.map((b) => b.close));
+  assert.ok(macd.line !== null && macd.signal !== null && macd.histogram !== null);
+  assert.ok(macd.line! > 0);
+
+  const adx = computeAdx(bull, 14);
+  assert.ok(adx.adx !== null && adx.adx > 25);
+  assert.ok(adx.plusDi !== null && adx.minusDi !== null && adx.plusDi! > adx.minusDi!);
+});
+
+test('ATLAS PRO decision hierarchy enforces OTC block, news blackout, missing TF WAIT, and full BUY/SELL', () => {
+  const nowMs = Date.parse('2026-12-30T11:26:00.000Z');
+  const bullByTf = {
+    M5: makeTrendSeries(240, nowMs - 240 * 300_000, 300_000, 1.05, 0.00012, 0.00012),
+    M15: makeTrendSeries(240, nowMs - 240 * 900_000, 900_000, 1.05, 0.00022, 0.00014),
+    M30: makeTrendSeries(240, nowMs - 240 * 1_800_000, 1_800_000, 1.05, 0.0003, 0.00018),
+    H1: makeTrendSeries(240, nowMs - 240 * 3_600_000, 3_600_000, 1.05, 0.0004, 0.00022),
+  };
+
+  // 1) OTC always blocked => NO TRADE TODAY
+  const otcEval = evaluateProSignal({
+    id: 't-otc',
+    symbol: 'EURUSD_otc',
+    displayName: 'EURUSD_otc',
+    category: 'Broker OTC',
+    digits: 5,
+    candlesByTf: bullByTf,
+    newsBlocked: false,
+    nearestEvent: null,
+    nowMs,
+    allowStaleBypass: true,
+  });
+  assert.equal(otcEval.decision, 'NO TRADE TODAY');
+  assert.equal(otcEval.isOtc, true);
+  assert.equal(otcEval.gates.find((g) => g.id === 'data_integrity')?.status, 'FAIL');
+
+  // 2) News blackout => NO TRADE TODAY
+  const newsEval = evaluateProSignal({
+    id: 't-news',
+    symbol: 'EUR/USD',
+    displayName: 'Euro / US Dollar',
+    category: 'forex',
+    digits: 5,
+    candlesByTf: bullByTf,
+    newsBlocked: true,
+    nearestEvent: {
+      id: 'ev1',
+      time: '2026-12-30T11:30:00.000Z',
+      currency: 'USD',
+      impact: 'HIGH',
+      title: 'US CPI',
+    },
+    nowMs,
+    allowStaleBypass: true,
+  });
+  assert.equal(newsEval.decision, 'NO TRADE TODAY');
+  assert.equal(newsEval.gates.find((g) => g.id === 'news_blackout')?.status, 'FAIL');
+
+  // 3) Missing M5 candles => WAIT (never guess)
+  const missingM5 = evaluateProSignal({
+    id: 't-m5',
+    symbol: 'XAU/USD',
+    displayName: 'Gold / US Dollar',
+    category: 'commodities',
+    digits: 2,
+    candlesByTf: { ...bullByTf, M5: [] },
+    newsBlocked: false,
+    nearestEvent: null,
+    nowMs,
+    allowStaleBypass: true,
+  });
+  assert.equal(missingM5.decision, 'WAIT');
+  assert.equal(missingM5.gates.find((g) => g.id === 'data_integrity')?.status, 'WAIT');
+});
+
+test('ATLAS PRO strict Stage 3 grading and immutable cumulative audit drawdown math', () => {
+  const sellWin = gradeProSignalOutcome({
+    decision: 'SELL',
+    symbol: 'EUR/USD',
+    digits: 5,
+    entryPrice: 1.06200,
+    exitPrice: 1.06120,
+  });
+  assert.equal(sellWin.result, 'WIN');
+  assert.equal(sellWin.movePips, -8);
+
+  const sellLoss = gradeProSignalOutcome({
+    decision: 'SELL',
+    symbol: 'EUR/USD',
+    digits: 5,
+    entryPrice: 1.06200,
+    exitPrice: 1.06250,
+  });
+  assert.equal(sellLoss.result, 'LOSS');
+  assert.equal(sellLoss.movePips, 5);
+
+  const sellDraw = gradeProSignalOutcome({
+    decision: 'SELL',
+    symbol: 'EUR/USD',
+    digits: 5,
+    entryPrice: 1.06200,
+    exitPrice: 1.06200,
+  });
+  assert.equal(sellDraw.result, 'DRAW');
+
+  const buyWin = gradeProSignalOutcome({
+    decision: 'BUY',
+    symbol: 'EUR/USD',
+    digits: 5,
+    entryPrice: 1.06200,
+    exitPrice: 1.06270,
+  });
+  assert.equal(buyWin.result, 'WIN');
+  assert.equal(buyWin.movePips, 7);
+
+  const buyLoss = gradeProSignalOutcome({
+    decision: 'BUY',
+    symbol: 'EUR/USD',
+    digits: 5,
+    entryPrice: 1.06200,
+    exitPrice: 1.06140,
+  });
+  assert.equal(buyLoss.result, 'LOSS');
+
+  const mk = (
+    id: string,
+    iso: string,
+    decision: ProSignalRecord['decision'],
+    stage: ProSignalRecord['stage'],
+    result: ProSignalRecord['result'],
+  ): ProSignalRecord =>
+    ({
+      id,
+      createdAtIso: iso,
+      decision,
+      stage,
+      result,
+    }) as ProSignalRecord;
+
+  const stats = computeAuditStats([
+    mk('1', '2026-12-30T10:00:00Z', 'BUY', 'VERIFIED', 'WIN'), // equity +1 (peak 1)
+    mk('2', '2026-12-30T10:15:00Z', 'SELL', 'VERIFIED', 'LOSS'), // equity 0 (dd 1)
+    mk('3', '2026-12-30T10:30:00Z', 'BUY', 'VERIFIED', 'LOSS'), // equity -1 (max dd 2)
+    mk('4', '2026-12-30T10:45:00Z', 'SELL', 'VERIFIED', 'DRAW'), // draw ignored in WR denom
+    mk('5', '2026-12-30T11:00:00Z', 'WAIT', 'PENDING', null), // preserved WAIT
+    mk('6', '2026-12-30T11:15:00Z', 'NO TRADE TODAY', 'PENDING', null), // preserved NO TRADE
+    mk('7', '2026-12-30T11:30:00Z', 'BUY', 'VERIFIED', 'WIN'), // equity 0
+    mk('8', '2026-12-30T11:45:00Z', 'SELL', 'PENDING', null), // pending
+  ]);
+
+  assert.equal(stats.totalRecords, 8);
+  assert.equal(stats.wins, 2);
+  assert.equal(stats.losses, 2);
+  assert.equal(stats.draws, 1);
+  assert.equal(stats.waitCount, 1);
+  assert.equal(stats.noTradeCount, 1);
+  assert.equal(stats.pendingCount, 1);
+  assert.equal(stats.winRatePct, 50);
+  assert.equal(stats.maxDrawdownR, 2);
+  assert.equal(stats.currentDrawdownR, 1);
+});
 

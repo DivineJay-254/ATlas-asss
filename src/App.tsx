@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -9,6 +9,7 @@ import {
   Newspaper,
   PlugZap,
   RefreshCw,
+  ShieldCheck,
 } from 'lucide-react';
 import {
   areBrokerInputsComplete,
@@ -38,6 +39,8 @@ import type {
   HeadlineItem,
   JournalEntry,
   MarketId,
+  ProBoardPayload,
+  ProSignalRecord,
   RiskConfig,
   RiskUsageState,
   SignalsBoardPayload,
@@ -49,14 +52,22 @@ import { MarketsExplorer } from './components/MarketsExplorer.tsx';
 import { NewsAndHeadlines } from './components/NewsAndHeadlines.tsx';
 import { NotificationCenter } from './components/NotificationCenter.tsx';
 import { OfflineIndicator } from './components/OfflineIndicator.tsx';
+import { ProSignalPanel } from './components/ProSignalPanel.tsx';
 import { PWAInstallButton } from './components/PWAInstallButton.tsx';
 import { RiskCalculator } from './components/RiskCalculator.tsx';
 import { SignalJournal } from './components/SignalJournal.tsx';
 import { TradingViewTechnicalAnalysis } from './components/TradingViewTechnicalAnalysis.tsx';
 import { TradingViewTickerTape } from './components/TradingViewTickerTape.tsx';
 import { TradingViewWidget } from './components/TradingViewWidget.tsx';
+import {
+  getDoorbellKindForAlert,
+  loadSoundEnabled,
+  playDoorbellChime,
+  saveSoundEnabled,
+  unlockDoorbellAudio,
+} from './utils/doorbellSound.ts';
 
-type TabKey = 'today' | 'markets' | 'news' | 'calculator' | 'journal';
+type TabKey = 'today' | 'pro' | 'markets' | 'news' | 'calculator' | 'journal';
 
 const JOURNAL_STORAGE_KEY = 'atlas.signal.journal.v1';
 const GOLD_JOURNAL_STORAGE_KEY = 'atlas.gold.journal.v1';
@@ -269,6 +280,7 @@ function computeCombinedRiskUsage(
 
 const TABS: Array<{ key: TabKey; label: string; icon: typeof Activity }> = [
   { key: 'today', label: 'Today', icon: Activity },
+  { key: 'pro', label: 'PRO', icon: ShieldCheck },
   { key: 'markets', label: 'Markets', icon: Globe },
   { key: 'news', label: 'News', icon: Newspaper },
   { key: 'calculator', label: 'Size', icon: Calculator },
@@ -293,6 +305,8 @@ function AtlasDashboard() {
 
   const [feeds, setFeeds] = useState<FeedsSnapshotPayload | null>(null);
   const [signalsBoard, setSignalsBoard] = useState<SignalsBoardPayload | null>(null);
+  const [proState, setProState] = useState<ProBoardPayload | null>(null);
+  const [loadingPro, setLoadingPro] = useState(false);
   const [loadingFeeds, setLoadingFeeds] = useState(false);
   const [feedsError, setFeedsError] = useState<string | null>(null);
 
@@ -318,6 +332,26 @@ function AtlasDashboard() {
   const [browserPermission, setBrowserPermission] = useState<NotificationPermission | 'unsupported'>(
     () => getBrowserNotificationPermission(),
   );
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => loadSoundEnabled());
+  const soundEnabledRef = useRef(soundEnabled);
+  useEffect(() => {
+    soundEnabledRef.current = soundEnabled;
+    saveSoundEnabled(soundEnabled);
+  }, [soundEnabled]);
+
+  // Unlock Web Audio on first user click/tap so incoming trade & news doorbells ring cleanly
+  useEffect(() => {
+    const unlock = () => {
+      unlockDoorbellAudio();
+    };
+    window.addEventListener('pointerdown', unlock, { once: true, passive: true });
+    window.addEventListener('keydown', unlock, { once: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('keydown', unlock);
+    };
+  }, []);
+
   const [liveAlertToast, setLiveAlertToast] = useState<AppNotification | null>(null);
   const [jumpSymbol, setJumpSymbol] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -369,6 +403,12 @@ function AtlasDashboard() {
       return [{ ...alert, read: false }, ...prev].slice(0, 50);
     });
     if (showBanner) {
+      if (soundEnabledRef.current) {
+        const bellKind = getDoorbellKindForAlert(alert.type);
+        if (bellKind) {
+          playDoorbellChime(bellKind);
+        }
+      }
       setLiveAlertToast(alert);
       window.setTimeout(() => {
         setLiveAlertToast((cur) => (cur?.id === alert.id ? null : cur));
@@ -437,6 +477,38 @@ function AtlasDashboard() {
     }
   }, []);
 
+  const loadProState = useCallback(async () => {
+    setLoadingPro(true);
+    try {
+      const res = await fetch('/api/pro/state');
+      if (!res.ok) return;
+      const data = (await res.json()) as ProBoardPayload;
+      setProState(data);
+    } catch {
+      // ignore
+    } finally {
+      setLoadingPro(false);
+    }
+  }, []);
+
+  const handleEvaluateProSymbol = useCallback(async (symbol: string): Promise<ProSignalRecord | null> => {
+    const res = await fetch('/api/pro/evaluate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ symbol }),
+    });
+    const body = (await res.json().catch(() => ({}))) as {
+      record?: ProSignalRecord;
+      state?: ProBoardPayload;
+      error?: string;
+    };
+    if (!res.ok) {
+      throw new Error(body.error ?? `Evaluation failed (${res.status})`);
+    }
+    if (body.state) setProState(body.state);
+    return body.record ?? null;
+  }, []);
+
   const loadServerNotifications = useCallback(async () => {
     try {
       const res = await fetch('/api/notifications');
@@ -474,8 +546,9 @@ function AtlasDashboard() {
   useEffect(() => {
     void loadFeeds(false);
     void loadSignals();
+    void loadProState();
     void loadServerNotifications();
-  }, [loadFeeds, loadSignals, loadServerNotifications]);
+  }, [loadFeeds, loadSignals, loadProState, loadServerNotifications]);
 
   useEffect(() => {
     const es = new EventSource('/api/feeds/stream');
@@ -487,6 +560,9 @@ function AtlasDashboard() {
     });
     es.addEventListener('signals_update', () => {
       void loadSignals();
+    });
+    es.addEventListener('pro_update', () => {
+      void loadProState();
     });
     es.addEventListener('notification', (ev: MessageEvent) => {
       try {
@@ -505,13 +581,14 @@ function AtlasDashboard() {
     const fallbackPoll = window.setInterval(() => {
       void loadFeeds(false);
       void loadSignals();
+      void loadProState();
       void loadServerNotifications();
     }, 30_000);
     return () => {
       es.close();
       window.clearInterval(fallbackPoll);
     };
-  }, [loadFeeds, loadSignals, loadServerNotifications, mergeIncomingAlert]);
+  }, [loadFeeds, loadSignals, loadProState, loadServerNotifications, mergeIncomingAlert]);
 
   async function handleTestConnections() {
     setTestingConnections(true);
@@ -579,6 +656,17 @@ function AtlasDashboard() {
     setNotifications((prev) => prev.map((n) => (n.id === alert.id ? { ...n, read: true } : n)));
     setLiveAlertToast(null);
     const upperSym = alert.symbol.trim().toUpperCase();
+    if (
+      alert.type === 'WIN' ||
+      alert.type === 'LOSS' ||
+      alert.type === 'DRAW' ||
+      alert.type === 'WAIT' ||
+      alert.type === 'NO TRADE TODAY' ||
+      alert.title.startsWith('PRO ')
+    ) {
+      setTab('pro');
+      return;
+    }
     if (alert.type === 'NEWS' || upperSym === 'MARKET' || upperSym === 'USD PAIRS') {
       if (upperSym === 'XAU/USD') setMarket('XAUUSD');
       else if (upperSym === 'EUR/USD') setMarket('EURUSD');
@@ -816,7 +904,7 @@ function AtlasDashboard() {
       <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-[#0b1117]/95 backdrop-blur-md">
         <div className="max-w-5xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-2 sm:gap-3">
           <span className="text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0">
-            ATLAS
+            ATLAS <span className="text-sky-400">PRO</span>
           </span>
 
           <nav className="hidden md:flex items-center gap-1 p-1 rounded-xl bg-[#111822] border border-slate-800">
@@ -841,6 +929,20 @@ function AtlasDashboard() {
               notifications={notifications}
               unreadCount={unreadAlerts}
               browserPermission={browserPermission}
+              soundEnabled={soundEnabled}
+              onToggleSound={() => {
+                unlockDoorbellAudio();
+                setSoundEnabled((prev) => {
+                  const next = !prev;
+                  if (next) playDoorbellChime('trade');
+                  return next;
+                });
+              }}
+              onTestSound={() => {
+                unlockDoorbellAudio();
+                playDoorbellChime('trade');
+                notify('Ding-dong! Doorbell chime tested.');
+              }}
               onRequestBrowserPermission={handleRequestBrowserPermission}
               onMarkAllRead={handleMarkAllRead}
               onClearAll={handleClearNotifications}
@@ -1113,6 +1215,37 @@ function AtlasDashboard() {
               </div>
             )}
 
+            {/* Slim ATLAS PRO 8-Gate Summary Link */}
+            {(() => {
+              const proActive = proState?.latestBySymbol.find(
+                (r) => r.symbol.toUpperCase() === activeDisplaySymbol.toUpperCase(),
+              );
+              return (
+                <button
+                  type="button"
+                  onClick={() => setTab('pro')}
+                  className="w-full text-left rounded-xl border border-sky-500/35 bg-[#111822] hover:border-sky-400/60 px-4 py-3 flex flex-wrap items-center justify-between gap-2 transition-colors cursor-pointer"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <ShieldCheck className="w-4 h-4 text-sky-400 shrink-0" />
+                    <span className="text-xs font-semibold text-white truncate">
+                      PRO M5–H1 Check ({activeDisplaySymbol}):{' '}
+                      <span className="text-sky-300">
+                        {proActive
+                          ? `${proActive.decision} (${proActive.scorePassed}/${proActive.scoreTotal} gates)`
+                          : 'Loading…'}
+                      </span>
+                    </span>
+                  </div>
+                  <span className="text-[11px] font-mono text-slate-300 whitespace-nowrap">
+                    {proState
+                      ? `Early alert ${formatHalifaxDateTime(proState.cycle.nextEarlyAlertIso)} → Open PRO`
+                      : 'Open PRO'}
+                  </span>
+                </button>
+              );
+            })()}
+
             {/* Timeframe Switcher + TradingView Signal Gauge + Quick Log */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
               <div className="lg:col-span-5 space-y-3">
@@ -1229,6 +1362,13 @@ function AtlasDashboard() {
               </div>
             </div>
           </div>
+        ) : tab === 'pro' ? (
+          <ProSignalPanel
+            proState={proState}
+            loading={loadingPro}
+            onRefresh={() => void loadProState()}
+            onEvaluateSymbol={handleEvaluateProSymbol}
+          />
         ) : tab === 'markets' ? (
           <MarketsExplorer
             onOpenAutoMarket={(m) => {
@@ -1334,7 +1474,7 @@ function AtlasDashboard() {
       {/* Mobile Bottom Thumb Tab Bar */}
       <nav
         aria-label="Primary navigation"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-16 border-t border-slate-800 bg-[#0b1117]/95 backdrop-blur-md grid grid-cols-5 items-center px-1"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-16 border-t border-slate-800 bg-[#0b1117]/95 backdrop-blur-md grid grid-cols-6 items-center px-1"
       >
         {TABS.map(({ key, label, icon: Icon }) => {
           const active = tab === key;
